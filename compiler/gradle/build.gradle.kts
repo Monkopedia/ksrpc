@@ -52,7 +52,7 @@ gradlePlugin {
         implementationClass = "com.monkopedia.ksrpc.gradle.KsrpcGradlePlugin"
         displayName = "KSRPC Gradle Plugin"
         description = "A simple kotlin rpc library"
-        tags = listOf("kotlin", "kotlin/native", "kotlin/js", "kotlin/jvm", "json", "rpc")
+        tags = listOf("kotlin", "kotlin-native", "kotlin-js", "kotlin-jvm", "json", "rpc")
     }
 }
 
