@@ -18,22 +18,59 @@ jobs:
 
       - id: install-secret-key
         name: Install gpg secret key
+        env:
+          GPG_SECRET_KEY: ${{ secrets.OSSRH_GPG_SECRET_KEY }}
         run: |
-          cat <(echo -e "${{ secrets.OSSRH_GPG_SECRET_KEY }}") | gpg --batch --import
+          echo -e "$GPG_SECRET_KEY" | gpg --batch --import
           gpg --list-secret-keys --keyid-format LONG
 
-      - name: Publish compiler plugins
-        run: cd compiler && ./gradlew publish -PmavenCentralUsername=${{ secrets.OSSRH_USERNAME }} -PmavenCentralPassword=${{ secrets.OSSRH_TOKEN }} -Psigning.gnupg.passphrase='${{ secrets.OSSRH_GPG_SECRET_KEY_PASSWORD }}' -Psigning.gnupg.keyName=5B83421E2338B907 -PRELEASE_SIGNING_ENABLED=true
+      # Credentials reach Gradle through the environment or ~/.gradle/gradle.properties,
+      # never as -P arguments, so they stay out of the command line and out of the
+      # generated step script. The signing passphrase can't go in an environment
+      # variable: its property name contains dots, and gradlew's #!/bin/sh drops
+      # dotted variable names on runners where /bin/sh is dash. It is written by
+      # java.util.Properties so every character is escaped the way Gradle reads it back.
+      - name: Write signing passphrase to Gradle properties
         env:
-          MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
-          MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}
+          GPG_PASSPHRASE: ${{ secrets.OSSRH_GPG_SECRET_KEY_PASSWORD }}
+        run: |
+          umask 077
+          mkdir -p ~/.gradle
+          cat > "$RUNNER_TEMP/WriteProperty.java" <<'JAVA'
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
+          import java.util.Properties;
+
+          public class WriteProperty {
+              public static void main(String[] args) throws Exception {
+                  Properties properties = new Properties();
+                  properties.setProperty(args[0], System.getenv(args[1]));
+                  try (OutputStream out = new FileOutputStream(args[2], true)) {
+                      properties.store(out, null);
+                  }
+              }
+          }
+          JAVA
+          java "$RUNNER_TEMP/WriteProperty.java" signing.gnupg.passphrase GPG_PASSPHRASE ~/.gradle/gradle.properties
+
+      - name: Publish compiler plugins
+        run: cd compiler && ./gradlew publish -Psigning.gnupg.keyName=5B83421E2338B907 -PRELEASE_SIGNING_ENABLED=true
+        env:
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.OSSRH_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.OSSRH_TOKEN }}
 
       - name: Publish to Gradle Plugin Portal
-        run: cd compiler && ./gradlew :ksrpc-gradle-plugin:publishPlugins -Pgradle.publish.key=${{ secrets.GRADLE_PUBLISH_KEY }} -Pgradle.publish.secret=${{ secrets.GRADLE_PUBLISH_SECRET }} -Psigning.gnupg.passphrase='${{ secrets.OSSRH_GPG_SECRET_KEY_PASSWORD }}' -Psigning.gnupg.keyName=5B83421E2338B907 -PRELEASE_SIGNING_ENABLED=true
+        run: cd compiler && ./gradlew :ksrpc-gradle-plugin:publishPlugins -Psigning.gnupg.keyName=5B83421E2338B907 -PRELEASE_SIGNING_ENABLED=true
+        env:
+          GRADLE_PUBLISH_KEY: ${{ secrets.GRADLE_PUBLISH_KEY }}
+          GRADLE_PUBLISH_SECRET: ${{ secrets.GRADLE_PUBLISH_SECRET }}
 
       - name: Publish all packages
-        run: ./gradlew publish -PmavenCentralUsername=${{ secrets.OSSRH_USERNAME }} -PmavenCentralPassword=${{ secrets.OSSRH_TOKEN }} -Psigning.gnupg.passphrase='${{ secrets.OSSRH_GPG_SECRET_KEY_PASSWORD }}' -Psigning.gnupg.keyName=5B83421E2338B907 -PRELEASE_SIGNING_ENABLED=true
+        run: ./gradlew publish -Psigning.gnupg.keyName=5B83421E2338B907 -PRELEASE_SIGNING_ENABLED=true
         env:
-          MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
-          MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.OSSRH_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.OSSRH_TOKEN }}
 
+      - name: Remove Gradle credentials
+        if: always()
+        run: rm -f ~/.gradle/gradle.properties
