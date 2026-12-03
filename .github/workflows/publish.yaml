@@ -52,6 +52,8 @@ jobs:
           }
           JAVA
           java "$RUNNER_TEMP/WriteProperty.java" signing.gnupg.passphrase GPG_PASSPHRASE ~/.gradle/gradle.properties
+          # umask only covers a file this step creates; setup-gradle may have made it already.
+          chmod 600 ~/.gradle/gradle.properties
 
       - name: Publish compiler plugins
         run: cd compiler && ./gradlew publish -Psigning.gnupg.keyName=5B83421E2338B907 -PRELEASE_SIGNING_ENABLED=true
