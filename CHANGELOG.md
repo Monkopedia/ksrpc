@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.1.6 (2026-12-03)
+
+Bug-fix patch release. No public API change.
+
+### Fixes
+
+- A flow subscription is attached to its source before `startCollection`
+  returns, so a hot source no longer drops values emitted in between (#247,
+  PR #248).
+- Incoming frames are bounded before allocation: the peer-supplied
+  `Content-Length` (#249, PR #254), inbound header lines (PR #274), the JSON-RPC
+  header loop (PR #283) and the length of a JSON-RPC message line (PR #288).
+- A flow error sends the error's message to the client rather than the server's
+  stack trace (#250, PR #260).
+- Wasm service companions stay resolvable under production dead-code
+  elimination (PR #265).
+- POSIX transports check `errno` on a failed read instead of treating it as end
+  of stream (PR #282), match the whole `errno` value (PR #289), and report the
+  `errno` when a write fails (PR #298).
+
+### Build / CI
+
+- Release credentials are passed through the environment and a private Gradle
+  properties file instead of on the command line (PR #312).
+- CI lints the build scripts, keeps test results, resolves the js/wasm npm
+  graph, and counts platform-skipped tests instead of reporting them as passed.
+
 ## 1.1.5 (2026-07-15)
 
 Bug-fix patch release. No API change.
