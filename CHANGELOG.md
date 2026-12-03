@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.7 (2026-12-03)
+
+Completes the 1.1.6 release. No code change from 1.1.6.
+
+- The Gradle Plugin Portal now rejects tags containing `/`, so the plugin's
+  `kotlin/native`, `kotlin/js` and `kotlin/jvm` tags are now `kotlin-native`,
+  `kotlin-js` and `kotlin-jvm`.
+- 1.1.6 is incomplete: only `ksrpc-compiler-plugin` and `ksrpc-gradle-plugin`
+  reached Maven Central, and none of the runtime libraries did. Use 1.1.7, which
+  includes every 1.1.6 change listed below.
+
 ## 1.1.6 (2026-12-03)
 
 Bug-fix patch release. No public API change.
