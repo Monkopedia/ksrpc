@@ -110,9 +110,8 @@ class JsonRpcWriterCloseCancellationTest {
         writerScope.cancel()
     }
 
-    private class SingleRequestTransformer(
-        private val request: JsonElement
-    ) : JsonRpcTransformer() {
+    private class SingleRequestTransformer(private val request: JsonElement) :
+        JsonRpcTransformer() {
         private var delivered = false
 
         override val isOpen: Boolean
