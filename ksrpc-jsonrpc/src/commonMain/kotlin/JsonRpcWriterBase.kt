@@ -432,11 +432,15 @@ class JsonRpcWriterBase(
     override suspend fun close() {
         try {
             comm.close(IllegalStateException("JsonRpcWriter is shutting down"))
+        } catch (t: CancellationException) {
+            throw t
         } catch (t: IllegalStateException) {
             // Sometimes expected
         }
         try {
             multiChannel.close()
+        } catch (t: CancellationException) {
+            throw t
         } catch (t: Throwable) {
             // Thats fine, just pending messages getting unhappy.
         }
