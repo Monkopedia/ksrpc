@@ -431,22 +431,28 @@ class JsonRpcWriterBase(
 
     override suspend fun close() {
         try {
-            comm.close(IllegalStateException("JsonRpcWriter is shutting down"))
-        } catch (t: CancellationException) {
-            throw t
-        } catch (t: IllegalStateException) {
-            // Sometimes expected
+            try {
+                comm.close(IllegalStateException("JsonRpcWriter is shutting down"))
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: IllegalStateException) {
+                // Sometimes expected
+            }
+            try {
+                multiChannel.close()
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                // Thats fine, just pending messages getting unhappy.
+            }
+        } finally {
+            // Always cancel registered handlers, even if this close was itself cancelled
+            // while waiting on a channel operation; otherwise active requests can keep
+            // running after the writer is gone.
+            val toCancel = handlers.values.toList()
+            handlers.clear()
+            toCancel.forEach { it.cancel(CancellationException("JsonRpcWriter closed")) }
         }
-        try {
-            multiChannel.close()
-        } catch (t: CancellationException) {
-            throw t
-        } catch (t: Throwable) {
-            // Thats fine, just pending messages getting unhappy.
-        }
-        val toCancel = handlers.values.toList()
-        handlers.clear()
-        toCancel.forEach { it.cancel(CancellationException("JsonRpcWriter closed")) }
     }
 
     override suspend fun registerDefault(service: SerializedService<String>) {
