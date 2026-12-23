@@ -22,13 +22,17 @@ import com.monkopedia.ksrpc.annotation.KsService
 import com.monkopedia.ksrpc.annotation.KsrpcInternal
 import com.monkopedia.ksrpc.channels.CallData
 import com.monkopedia.ksrpc.channels.CancellationSupport
+import com.monkopedia.ksrpc.channels.registerDefault
 import com.monkopedia.ksrpc.internal.HostSerializedChannelImpl
 import com.monkopedia.ksrpc.packets.internal.PacketCallId
 import com.monkopedia.ksrpc.sockets.asConnection
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.fail
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,7 +40,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.serializer
 
@@ -44,6 +50,12 @@ import kotlinx.serialization.builtins.serializer
 interface ConcurrentRegistrationEcho : RpcService {
     @KsMethod("/echo")
     suspend fun echo(value: String): String
+}
+
+@KsService
+interface ConcurrentRegistrationBlocking : RpcService {
+    @KsMethod("/block")
+    suspend fun block(value: String): String
 }
 
 /**
@@ -123,9 +135,50 @@ class ConcurrentRegistrationJvmTest {
         }
     }
 
+    /**
+     * Regression test for issue #308: closing a connection with many handlers in flight
+     * cancels them, and each one unregisters itself from another thread while close() is
+     * still cancelling the rest. close() must neither throw nor stop partway.
+     */
+    @Test
+    fun closeWithManyInFlightHandlersDoesNotThrow() = bounded {
+        repeat(CLOSE_ROUNDS) { round ->
+            val env = ksrpcEnvironment { errorListener = ErrorListener { } }
+            val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+            val callers = CoroutineScope(Dispatchers.Default + SupervisorJob())
+            val (serverOut, clientIn) = createPipe()
+            val (clientOut, serverIn) = createPipe()
+            val server = (serverIn to serverOut).asConnection(scope, env)
+            val client = (clientIn to clientOut).asConnection(scope, env)
+            val started = AtomicInteger()
+            val allStarted = CompletableDeferred<Unit>()
+            server.registerDefault<ConcurrentRegistrationBlocking, String>(
+                object : ConcurrentRegistrationBlocking {
+                    override suspend fun block(value: String): String {
+                        if (started.incrementAndGet() == IN_FLIGHT) allStarted.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            )
+            val stub = client.defaultChannel().toStub<ConcurrentRegistrationBlocking, String>()
+            try {
+                repeat(IN_FLIGHT) { i -> callers.launch { runCatching { stub.block("$i") } } }
+                allStarted.await()
+                val closeFailure = runCatching { server.close() }.exceptionOrNull()
+                assertNull(closeFailure, "round $round: server.close() threw $closeFailure")
+            } finally {
+                callers.cancel()
+                runCatching { client.close() }
+                scope.cancel()
+            }
+        }
+    }
+
     private companion object {
         const val WORKERS = 8
         const val PER_WORKER = 20_000
         const val TIMEOUT_MS = 10_000L
+        const val IN_FLIGHT = 300
+        const val CLOSE_ROUNDS = 5
     }
 }
