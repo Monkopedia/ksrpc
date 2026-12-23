@@ -179,22 +179,24 @@ class FlowCollectionLeakJvmTest {
         }
     }
 
-    private fun field(obj: Any, name: String): Any? {
+    // Takes several names because a field held `by lazy` is stored as `<name>$delegate`, and
+    // whether these fields are lazy is an implementation detail that has changed before.
+    private fun field(obj: Any, vararg names: String): Any? {
         var type: Class<*>? = obj.javaClass
         while (type != null) {
-            type.declaredFields.firstOrNull { it.name == name }?.let { f ->
+            type.declaredFields.firstOrNull { it.name in names }?.let { f ->
                 f.isAccessible = true
                 val value = f.get(obj)
                 return if (value is Lazy<*>) value.value else value
             }
             type = type.superclass
         }
-        error("no field $name on ${obj.javaClass}")
+        error("none of ${names.toList()} on ${obj.javaClass}")
     }
 
     private fun serviceMapSize(connection: Connection<String>): Int {
-        val serviceChannel = field(connection, "serviceChannel\$delegate")!!
-        return (field(serviceChannel, "serviceMap\$delegate") as Map<*, *>).size
+        val serviceChannel = field(connection, "serviceChannel\$delegate", "serviceChannel")!!
+        return (field(serviceChannel, "serviceMap\$delegate", "serviceMap") as Map<*, *>).size
     }
 
     private companion object {
