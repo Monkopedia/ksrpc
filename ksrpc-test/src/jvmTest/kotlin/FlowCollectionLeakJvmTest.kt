@@ -100,7 +100,8 @@ class FlowCollectionLeakJvmTest {
 
     /**
      * Cancels while items are still arriving. The cleanup calls then run in a cancelled
-     * coroutine; unless they are sent anyway, the token and collector stay registered.
+     * coroutine; unless they are sent anyway, the token, the collector and the flow service
+     * stay registered.
      */
     @Test
     fun collectionsCancelledMidStreamLeaveNothingRegistered() = withPipes { client, server, stub ->
@@ -155,6 +156,10 @@ class FlowCollectionLeakJvmTest {
             }
 
             override suspend fun counting(prefix: String): Flow<String> = flow {
+                // As in [endless]: the client must hold its token before items arrive,
+                // or a cancellation can land while startCollection is still in flight
+                // (#326). Without the delay, items can outrun that reply on a busy machine.
+                delay(50)
                 var next = 0
                 while (true) emit(prefix + next++)
             }
