@@ -21,7 +21,12 @@ import com.monkopedia.ksrpc.annotation.KsrpcInternal
 import com.monkopedia.ksrpc.sockets.internal.swallow
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 
 class SocketPacketUtilsSwallowTest {
     @Test
@@ -45,5 +50,21 @@ class SocketPacketUtilsSwallowTest {
         }
 
         assertEquals(5, value)
+    }
+
+    @Test
+    fun swallowRethrowsCancellationAndDoesNotContinueTheCoroutine() = runBlockingUnit {
+        val entered = CompletableDeferred<Unit>()
+        var continuedAfterSwallow = false
+        val job = launch {
+            swallow {
+                entered.complete(Unit)
+                awaitCancellation()
+            }
+            continuedAfterSwallow = true
+        }
+        entered.await()
+        job.cancelAndJoin()
+        assertFalse(continuedAfterSwallow)
     }
 }

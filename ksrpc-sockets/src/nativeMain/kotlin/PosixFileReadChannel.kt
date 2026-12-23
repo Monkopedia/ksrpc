@@ -77,8 +77,14 @@ actual suspend inline fun withStdInOut(
         try {
             withConnection(connection)
         } finally {
-            swallow { connection.close() }
-            swallow { output.close() }
+            // Keep output cleanup unconditional: if connection.close() is cancelled, its
+            // CancellationException must still propagate, but output.close() must still run
+            // so the dedicated writer thread and its descriptor do not leak.
+            try {
+                swallow { connection.close() }
+            } finally {
+                swallow { output.close() }
+            }
         }
     }
 }
