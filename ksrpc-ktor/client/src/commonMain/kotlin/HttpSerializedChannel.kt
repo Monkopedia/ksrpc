@@ -85,9 +85,9 @@ internal class HttpSerializedChannel(
                 if (data.isBinary) data.readBinary().asByteReadChannel() else data.readSerialized()
             )
         }
-        // Recover the ksrpc error code from headers / mapping. Header takes precedence so a
-        // non-default mapping can still surface the user's original code; otherwise fall
-        // back to the inverse of [errorCodeToHttpStatus]. If neither identifies the response
+        // Recover the ksrpc error code from headers / mapping. The server sends the header on
+        // every error, and it takes precedence because several codes may share a status;
+        // a response without it falls back to the inverse of [errorCodeToHttpStatus]. If neither identifies the response
         // as an error, treat it as a normal payload.
         val headerCode = response.headers[KSRPC_ERROR_CODE_HEADER]?.toIntOrNull()
         val statusCode = response.status.value

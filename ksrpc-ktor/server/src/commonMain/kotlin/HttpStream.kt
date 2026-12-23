@@ -161,14 +161,9 @@ private suspend fun RoutingContext.execCall(
                 "Responding to $channelId/$method with error ${response.errorCode}"
             )
             val mappedStatus = errorCodeToHttpStatus[response.errorCode]
-            if (mappedStatus == null) {
-                // Fallback: status 500 + original code in header so the client can recover
-                // the user-defined code for typed-payload routing.
-                call.response.headers.append(
-                    KSRPC_ERROR_CODE_HEADER,
-                    response.errorCode.toString()
-                )
-            }
+            // Always send the code: several codes may share a status, so the status alone
+            // cannot identify it (#320).
+            call.response.headers.append(KSRPC_ERROR_CODE_HEADER, response.errorCode.toString())
             call.response.headers.append(
                 KSRPC_ERROR_MESSAGE_HEADER,
                 response.errorMessage.replace('\n', ' ')
@@ -217,9 +212,7 @@ private suspend inline fun RoutingContext.runCatching(
             else -> KsrpcException.INTERNAL_ERROR_CODE
         }
         val mappedStatus = errorCodeToHttpStatus[code]
-        if (mappedStatus == null) {
-            call.response.headers.append(KSRPC_ERROR_CODE_HEADER, code.toString())
-        }
+        call.response.headers.append(KSRPC_ERROR_CODE_HEADER, code.toString())
         // Concise message only — full stack stays server-side via the logger above,
         // not in HTTP headers or response body. Header-safe (no embedded newlines).
         val concise = (t.message ?: t.toString()).replace('\n', ' ')
