@@ -35,6 +35,8 @@ import com.monkopedia.ksrpc.channels.SerializedChannel
 import com.monkopedia.ksrpc.channels.SerializedService
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
@@ -53,9 +55,10 @@ class HostSerializedChannelImpl<T>(
     private val onCloseObservers = mutableSetOf<suspend () -> Unit>()
     private var isClosed: Boolean = false
 
-    private val serviceMap by lazy {
-        mutableMapOf<String, SerializedService<T>>()
-    }
+    // Written by registerHost and close(id), which run in handler coroutines; on a
+    // multi-threaded dispatcher those run on several threads at once (#319).
+    private val serviceMapLock = SynchronizedObject()
+    private val serviceMap = mutableMapOf<String, SerializedService<T>>()
 
     override suspend fun call(
         channelId: ChannelId,
@@ -66,7 +69,7 @@ class HostSerializedChannelImpl<T>(
         val channel = if (channelId.id.isEmpty()) {
             baseChannel.await()
         } else {
-            serviceMap[channelId.id] ?: throw RpcEndpointException(
+            synchronized(serviceMapLock) { serviceMap[channelId.id] } ?: throw RpcEndpointException(
                 "Cannot find service ${channelId.id}"
             )
         }
@@ -117,7 +120,7 @@ class HostSerializedChannelImpl<T>(
 
     override suspend fun close(id: ChannelId) {
         env.logger.debug("SerializedChannel", "Closing channel ${id.id}")
-        serviceMap.remove(id.id)?.let {
+        synchronized(serviceMapLock) { serviceMap.remove(id.id) }?.let {
             it.trackingService?.onSerializationClosed(it)
             it.close()
         }
@@ -127,11 +130,13 @@ class HostSerializedChannelImpl<T>(
         if (isClosed) return
         isClosed = true
         env.logger.debug("SerializedChannel", "Closing entire channel")
-        serviceMap.values.forEach {
+        val services = synchronized(serviceMapLock) {
+            serviceMap.values.toList().also { serviceMap.clear() }
+        }
+        services.forEach {
             it.trackingService?.onSerializationClosed(it)
             it.close()
         }
-        serviceMap.clear()
         val observers = onCloseObservers.toList()
         onCloseObservers.clear()
         observers.forEach { it.invoke() }
@@ -149,7 +154,7 @@ class HostSerializedChannelImpl<T>(
     override suspend fun registerHost(service: SerializedService<T>): ChannelId {
         val serviceId = ChannelId(randomUuid())
         env.logger.debug("SerializedChannel", "Registered host service ${serviceId.id}")
-        serviceMap[serviceId.id] = service
+        synchronized(serviceMapLock) { serviceMap[serviceId.id] = service }
         service.trackingService?.onSerializationCreated(service)
         return serviceId
     }
