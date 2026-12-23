@@ -36,7 +36,8 @@ class AutoClosingFlow<T>(private val delegate: KsFlowService<T>) : Flow<T> {
         try {
             delegate.collect(collector)
         } finally {
-            delegate.close()
+            // After cancellation the close is sent without waiting for the reply.
+            runCleanup { delegate.close() }
         }
     }
 }

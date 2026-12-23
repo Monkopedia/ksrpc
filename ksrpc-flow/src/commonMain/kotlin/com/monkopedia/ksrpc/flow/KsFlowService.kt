@@ -71,7 +71,10 @@ interface KsFlowService<T> :
      * collector is closed first, for instance because this side closed the
      * connection, throws an [RpcException]. A close by the peer, or a peer
      * that goes away, does not close the collector and does not end the
-     * collection (#277).
+     * collection (#277). However the collection ends, then closes the
+     * [KsCollectionToken]; a token from [asKsFlow] closes the collector in
+     * turn. After cancellation, the cancel and close calls are sent without
+     * waiting for their replies, so cancelling does not wait on the peer.
      */
     override suspend fun collect(collector: FlowCollector<T>) {
         val completion = CompletableDeferred<Unit>()
@@ -99,15 +102,26 @@ interface KsFlowService<T> :
             }
         }
         val token = startCollection(collectorImpl)
+        var cancelled = false
         try {
             completion.await()
         } catch (e: CancellationException) {
-            try {
-                token.cancelCollection()
-            } catch (_: Throwable) {
-                // best effort — we're cancelling anyway
-            }
+            cancelled = true
             throw e
+        } finally {
+            // The collection has ended. Closing the token unregisters it on the
+            // remote side; a token from asKsFlow then closes collectorImpl. After
+            // cancellation these calls are sent without waiting for the replies.
+            runCleanup {
+                if (cancelled) {
+                    try {
+                        token.cancelCollection()
+                    } catch (_: Throwable) {
+                        // best effort — closing the token below still ends it
+                    }
+                }
+                token.close()
+            }
         }
     }
 }
