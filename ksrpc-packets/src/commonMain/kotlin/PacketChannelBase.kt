@@ -37,6 +37,8 @@ import com.monkopedia.ksrpc.internal.SubserviceChannel
 import com.monkopedia.ksrpc.internal.randomUuid
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -97,10 +99,10 @@ abstract class PacketChannelBase<T>(
     // when the server receives a call and launches the handler; removed on completion (via
     // [unregisterHandler]) or on incoming cancel (via [cancelHandler]).
     //
-    // Access is single-threaded in practice: the receive loop serialises all mutations from
-    // that side, and completion-side removes run in the handler's own coroutine which races
-    // only with the (equally rare) incoming cancel — both touch the same concurrent map and
-    // neither cares which one wins.
+    // Inserts and completion-side removes run in the handler coroutines, which run on
+    // several threads at once on a multi-threaded dispatcher, so every access holds
+    // [handlersLock] (#319). Jobs are cancelled outside the lock.
+    private val handlersLock = SynchronizedObject()
     private val handlers = mutableMapOf<PacketCallId, Job>()
 
     init {
@@ -453,10 +455,12 @@ abstract class PacketChannelBase<T>(
         try {
             if (isClosed) return
             multiChannel.close()
-            handlers.values.forEach {
+            val handlerJobs = synchronized(handlersLock) {
+                handlers.values.toList().also { handlers.clear() }
+            }
+            handlerJobs.forEach {
                 it.cancel(CancellationException("PacketChannel closed"))
             }
-            handlers.clear()
             binaryChannels.values.forEach {
                 it.closeWithError(null)
             }
@@ -499,19 +503,18 @@ abstract class PacketChannelBase<T>(
 
     override fun registerHandler(callId: RpcCallId, job: Job) {
         if (callId !is PacketCallId) return
-        // Lock-free insert is fine here — each messageId is unique per direction, and the
-        // receive loop is single-threaded.
-        handlers[callId] = job
+        synchronized(handlersLock) { handlers[callId] = job }
     }
 
     override fun unregisterHandler(callId: RpcCallId) {
         if (callId !is PacketCallId) return
-        handlers.remove(callId)
+        synchronized(handlersLock) { handlers.remove(callId) }
     }
 
     override fun cancelHandler(callId: RpcCallId, cause: CancellationException?) {
         if (callId !is PacketCallId) return
-        handlers.remove(callId)?.cancel(cause ?: CancellationException("Remote cancellation"))
+        synchronized(handlersLock) { handlers.remove(callId) }
+            ?.cancel(cause ?: CancellationException("Remote cancellation"))
     }
 
     // endregion
