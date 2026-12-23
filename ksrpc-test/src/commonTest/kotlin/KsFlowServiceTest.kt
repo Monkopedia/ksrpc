@@ -27,10 +27,13 @@ import io.ktor.utils.io.close
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -38,6 +41,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * End-to-end tests for the KsFlowService sub-service protocol. Exercises the
@@ -317,6 +321,41 @@ class KsFlowServiceTest {
             flowService.close()
         }
     }
+
+    /**
+     * Closing the connection ends a collection that is still waiting for the
+     * remote flow, instead of leaving `collect` suspended. Only the remote side
+     * sends `onComplete` or `onError`; once the connection is gone neither can
+     * arrive (#317).
+     */
+    @Test
+    fun testCollectEndsWhenConnectionCloses() = executePipe(
+        serviceJob = { c ->
+            val flowService = flow {
+                emit("first")
+                awaitCancellation()
+            }.asKsFlow()
+            c.registerDefault(flowService.serialized<KsFlowService<String>, String>(c.env))
+        },
+        clientJob = { c ->
+            val stub = c.defaultChannel().toStub<KsFlowService<String>, String>()
+            val firstItem = CompletableDeferred<Unit>()
+            val outcome = CompletableDeferred<Result<Unit>>()
+            val job = GlobalScope.launch(Dispatchers.Default) {
+                outcome.complete(runCatching { stub.collect { firstItem.complete(Unit) } })
+            }
+            withTimeout(5000) { firstItem.await() }
+            c.close()
+            val result = withTimeoutOrNull(5000) { outcome.await() }
+            job.cancel()
+            assertNotNull(result, "collect was still suspended 5s after the connection closed")
+            val failure = result.exceptionOrNull()
+            assertIs<RpcException>(
+                failure,
+                "expected collect to fail with RpcException; got $result"
+            )
+        }
+    )
 
     private fun executePipe(
         serviceJob: suspend (Connection<String>) -> Unit,

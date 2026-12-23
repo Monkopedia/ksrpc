@@ -16,6 +16,7 @@
 package com.monkopedia.ksrpc.flow
 
 import com.monkopedia.ksrpc.RpcBidiService
+import com.monkopedia.ksrpc.RpcException
 import com.monkopedia.ksrpc.RpcFailure
 import com.monkopedia.ksrpc.RpcService
 import com.monkopedia.ksrpc.annotation.KsMethod
@@ -66,7 +67,11 @@ interface KsFlowService<T> :
      * Default [Flow.collect] implementation: wraps [collector] in a
      * [KsFlowCollector], calls [startCollection], and suspends until
      * `onComplete` or `onError`. On coroutine cancellation, cancels the
-     * underlying collection via [KsCollectionToken.cancelCollection].
+     * underlying collection via [KsCollectionToken.cancelCollection]. If the
+     * collector is closed first, for instance because this side closed the
+     * connection, throws an [RpcException]. A close by the peer, or a peer
+     * that goes away, does not close the collector and does not end the
+     * collection (#277).
      */
     override suspend fun collect(collector: FlowCollector<T>) {
         val completion = CompletableDeferred<Unit>()
@@ -83,7 +88,15 @@ interface KsFlowService<T> :
                 completion.complete(Unit)
             }
 
-            override suspend fun close() = Unit
+            // Closed when its registration goes away, which includes this side
+            // closing the connection. Neither terminal signal can arrive after
+            // that, so end the collection here. A no-op once it has ended. A
+            // peer-initiated close does not reach here yet (#277).
+            override suspend fun close() {
+                completion.completeExceptionally(
+                    RpcException("Flow collector closed before the flow completed")
+                )
+            }
         }
         val token = startCollection(collectorImpl)
         try {
