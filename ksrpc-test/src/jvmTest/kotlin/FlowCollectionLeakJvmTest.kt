@@ -53,6 +53,9 @@ interface FlowLeakJvmService : RpcBidiService {
 
     @KsMethod("/endless")
     suspend fun endless(prefix: String): Flow<String>
+
+    @KsMethod("/counting")
+    suspend fun counting(prefix: String): Flow<String>
 }
 
 /**
@@ -95,7 +98,31 @@ class FlowCollectionLeakJvmTest {
         assertDrained(client, server)
     }
 
-    private suspend fun assertDrained(client: Connection<String>, server: Connection<String>) {
+    /**
+     * Cancels while items are still arriving. The cleanup calls then run in a cancelled
+     * coroutine; unless they are sent anyway, the token and collector stay registered.
+     */
+    @Test
+    fun collectionsCancelledMidStreamLeaveNothingRegistered() = withPipes { client, server, stub ->
+        repeat(MID_STREAM_COLLECTIONS) {
+            val enoughItems = CompletableDeferred<Unit>()
+            val job = GlobalScope.launch(Dispatchers.Default) {
+                var received = 0
+                stub.counting("x").collect {
+                    if (++received == MID_STREAM_ITEMS) enoughItems.complete(Unit)
+                }
+            }
+            withTimeout(5000) { enoughItems.await() }
+            withTimeout(5000) { job.cancelAndJoin() }
+        }
+        assertDrained(client, server, MID_STREAM_COLLECTIONS)
+    }
+
+    private suspend fun assertDrained(
+        client: Connection<String>,
+        server: Connection<String>,
+        collections: Int = COLLECTIONS
+    ) {
         // Teardown runs over the wire, so give it a moment rather than reading once.
         withTimeoutOrNull(5000) {
             while (serviceMapSize(client) + serviceMapSize(server) != 0) delay(10)
@@ -103,7 +130,7 @@ class FlowCollectionLeakJvmTest {
         assertEquals(
             "client=0 server=0",
             "client=${serviceMapSize(client)} server=${serviceMapSize(server)}",
-            "sub-services still registered after $COLLECTIONS collections ended"
+            "sub-services still registered after $collections collections ended"
         )
     }
 
@@ -125,6 +152,11 @@ class FlowCollectionLeakJvmTest {
             override suspend fun failing(prefix: String): Flow<String> = flow {
                 emit(prefix + "a")
                 throw IllegalStateException("failing on purpose")
+            }
+
+            override suspend fun counting(prefix: String): Flow<String> = flow {
+                var next = 0
+                while (true) emit(prefix + next++)
             }
 
             override suspend fun endless(prefix: String): Flow<String> = flow {
@@ -167,5 +199,7 @@ class FlowCollectionLeakJvmTest {
 
     private companion object {
         const val COLLECTIONS = 10
+        const val MID_STREAM_COLLECTIONS = 200
+        const val MID_STREAM_ITEMS = 20
     }
 }

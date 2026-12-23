@@ -24,8 +24,10 @@ import com.monkopedia.ksrpc.annotation.KsService
 import com.monkopedia.ksrpc.toException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.withContext
 
 /**
  * Sub-service interface that bridges a [Flow] over the ksrpc sub-service
@@ -104,8 +106,11 @@ interface KsFlowService<T> :
         try {
             completion.await()
         } catch (e: CancellationException) {
+            // NonCancellable here and below: this coroutine may already be
+            // cancelled, and a call that has to suspend before it is sent would
+            // then throw without sending anything.
             try {
-                token.cancelCollection()
+                withContext(NonCancellable) { token.cancelCollection() }
             } catch (_: Throwable) {
                 // best effort — we're cancelling anyway
             }
@@ -114,7 +119,7 @@ interface KsFlowService<T> :
             // The collection has ended. Closing the token unregisters it on the
             // remote side; a token from asKsFlow then closes collectorImpl.
             try {
-                token.close()
+                withContext(NonCancellable) { token.close() }
             } catch (_: Throwable) {
                 // best effort — the connection may already be gone
             }
