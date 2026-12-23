@@ -16,10 +16,8 @@
 package com.monkopedia.ksrpc.flow
 
 import com.monkopedia.ksrpc.annotation.KsrpcInternal
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
-import kotlinx.coroutines.withContext
 
 /**
  * A [Flow] wrapper that closes the underlying [KsFlowService] after
@@ -38,10 +36,8 @@ class AutoClosingFlow<T>(private val delegate: KsFlowService<T>) : Flow<T> {
         try {
             delegate.collect(collector)
         } finally {
-            // NonCancellable: when collection ends by cancellation this coroutine is
-            // already cancelled, and a close that has to suspend before it is sent
-            // would throw without sending anything.
-            withContext(NonCancellable) { delegate.close() }
+            // After cancellation the close is sent without waiting for the reply.
+            runCleanup { delegate.close() }
         }
     }
 }

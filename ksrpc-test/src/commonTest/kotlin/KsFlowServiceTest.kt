@@ -34,6 +34,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -356,6 +357,60 @@ class KsFlowServiceTest {
             )
         }
     )
+
+    /**
+     * Cancelling a collection returns promptly even when the peer never answers the cleanup
+     * calls that follow it. The calls to cancel the collection and close the token and the
+     * flow service are still sent, but the cancelled caller does not wait on their replies,
+     * so a timeout around `collect` still works against a peer that has stopped answering.
+     */
+    // `release` holds every cleanup call until the test is done, so the peer never answers
+    // them while it matters, and the connections can still close afterwards. Written as an
+    // expression so the JS test can return its promise.
+    @OptIn(KsrpcInternal::class)
+    @Test
+    fun testCancelDoesNotWaitForUnansweredCleanup() = CompletableDeferred<Unit>().let { release ->
+        executePipe(
+            serviceJob = { c ->
+                val backing = object : KsFlowService<String> {
+                    override suspend fun startCollection(
+                        collector: KsFlowCollector<String>
+                    ): KsCollectionToken {
+                        // After the token has been returned, so the client is collecting.
+                        GlobalScope.launch(Dispatchers.Default) {
+                            delay(50)
+                            collector.onItem("only")
+                        }
+                        return object : KsCollectionToken {
+                            override suspend fun cancelCollection() = release.await()
+
+                            override suspend fun close() = release.await()
+                        }
+                    }
+
+                    override suspend fun close() = release.await()
+                }
+                c.registerDefault(backing.serialized<KsFlowService<String>, String>(c.env))
+            },
+            clientJob = { c ->
+                try {
+                    val stub = c.defaultChannel().toStub<KsFlowService<String>, String>()
+                    val firstItem = CompletableDeferred<Unit>()
+                    val job = GlobalScope.launch(Dispatchers.Default) {
+                        AutoClosingFlow(stub).collect { firstItem.complete(Unit) }
+                    }
+                    withTimeout(5000) { firstItem.await() }
+                    val returned = withTimeoutOrNull(2000) { job.cancelAndJoin() } != null
+                    assertTrue(
+                        returned,
+                        "cancelling the collection was still waiting on the peer after 2s"
+                    )
+                } finally {
+                    release.complete(Unit)
+                }
+            }
+        )
+    }
 
     private fun executePipe(
         serviceJob: suspend (Connection<String>) -> Unit,

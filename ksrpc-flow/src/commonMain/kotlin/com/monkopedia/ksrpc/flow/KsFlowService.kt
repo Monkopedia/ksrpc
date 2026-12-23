@@ -24,10 +24,8 @@ import com.monkopedia.ksrpc.annotation.KsService
 import com.monkopedia.ksrpc.toException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
-import kotlinx.coroutines.withContext
 
 /**
  * Sub-service interface that bridges a [Flow] over the ksrpc sub-service
@@ -75,7 +73,8 @@ interface KsFlowService<T> :
      * that goes away, does not close the collector and does not end the
      * collection (#277). However the collection ends, then closes the
      * [KsCollectionToken]; a token from [asKsFlow] closes the collector in
-     * turn.
+     * turn. After cancellation, the cancel and close calls are sent without
+     * waiting for their replies, so cancelling does not wait on the peer.
      */
     override suspend fun collect(collector: FlowCollector<T>) {
         val completion = CompletableDeferred<Unit>()
@@ -103,25 +102,25 @@ interface KsFlowService<T> :
             }
         }
         val token = startCollection(collectorImpl)
+        var cancelled = false
         try {
             completion.await()
         } catch (e: CancellationException) {
-            // NonCancellable here and below: this coroutine may already be
-            // cancelled, and a call that has to suspend before it is sent would
-            // then throw without sending anything.
-            try {
-                withContext(NonCancellable) { token.cancelCollection() }
-            } catch (_: Throwable) {
-                // best effort — we're cancelling anyway
-            }
+            cancelled = true
             throw e
         } finally {
             // The collection has ended. Closing the token unregisters it on the
-            // remote side; a token from asKsFlow then closes collectorImpl.
-            try {
-                withContext(NonCancellable) { token.close() }
-            } catch (_: Throwable) {
-                // best effort — the connection may already be gone
+            // remote side; a token from asKsFlow then closes collectorImpl. After
+            // cancellation these calls are sent without waiting for the replies.
+            runCleanup {
+                if (cancelled) {
+                    try {
+                        token.cancelCollection()
+                    } catch (_: Throwable) {
+                        // best effort — closing the token below still ends it
+                    }
+                }
+                token.close()
             }
         }
     }
