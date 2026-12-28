@@ -235,6 +235,9 @@ class JsonRpcWriterBase(
         }
         // Registered before it starts, because a cancel message can directly follow the request.
         if (callId != null) registerHandler(callId, handlerJob)
+        // [close] closes the writer before it cancels the registered handlers, so a handler that
+        // it missed is cancelled here (#336).
+        if (callId != null && writer.isClosed) cancelHandler(callId)
         handlerJob.start()
     }
 

@@ -256,7 +256,18 @@ abstract class PacketChannelBase<T>(
                     ).readSerialized(),
                     contextMap = contextMap
                 ),
-                onSentAfterCancel
+                onSentAfterCancel = {
+                    onSentAfterCancel()
+                    // The receiver of a request keeps the binary channel until its data ends. The
+                    // receiver of a response drops it, because its caller has gone.
+                    if (input) {
+                        try {
+                            sendBinaryEnd(input, binaryChannel, 0, endpoint)
+                        } catch (t: Throwable) {
+                            env.logger.debug("PacketChannel", "Ignoring failure ending binary", t)
+                        }
+                    }
+                }
             )
             launch {
                 val binaryData = response.readBinary()
@@ -296,20 +307,7 @@ abstract class PacketChannelBase<T>(
                         remaining -= take
                     }
                 }
-                send(
-                    Packet(
-                        input = input,
-                        binary = true,
-                        startBinary = false,
-                        id = binaryChannel,
-                        messageId = id.toString(),
-                        endpoint = endpoint,
-                        data = env.serialization.createCallData(
-                            ByteArraySerializer(),
-                            ByteArray(0)
-                        ).readSerialized()
-                    )
-                )
+                sendBinaryEnd(input, binaryChannel, id, endpoint)
                 env.logger.debug(
                     "SerializedChannel",
                     "Completed binary packetization for $binaryChannel"
@@ -355,6 +353,27 @@ abstract class PacketChannelBase<T>(
             )
         }
     }
+
+    /** Sends the empty packet that ends the data of [binaryChannel]. */
+    private suspend fun sendBinaryEnd(
+        input: Boolean,
+        binaryChannel: String,
+        messageId: Int,
+        endpoint: String
+    ) = send(
+        Packet(
+            input = input,
+            binary = true,
+            startBinary = false,
+            id = binaryChannel,
+            messageId = messageId.toString(),
+            endpoint = endpoint,
+            data = env.serialization.createCallData(
+                ByteArraySerializer(),
+                ByteArray(0)
+            ).readSerialized()
+        )
+    )
 
     private suspend fun getCallData(packet: Packet<T>): CallData<T> = if (packet.isError) {
         // The payload-less encode path uses a Unit-encoded placeholder in the data slot —

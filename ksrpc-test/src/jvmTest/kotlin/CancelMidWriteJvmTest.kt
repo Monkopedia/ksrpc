@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -45,12 +46,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -134,6 +136,30 @@ class CancelMidWriteJvmTest {
 
     @Test
     fun jsonRpcLineCloseWhileSendStalled() = closeWhileSendStalled(line)
+
+    @Test
+    fun packetScopeCompletesWhileSendStalled() = scopeCompletesWhileSendStalled(packet)
+
+    @Test
+    fun jsonRpcHeaderScopeCompletesWhileSendStalled() = scopeCompletesWhileSendStalled(header)
+
+    @Test
+    fun jsonRpcLineScopeCompletesWhileSendStalled() = scopeCompletesWhileSendStalled(line)
+
+    @Test
+    fun packetWaitingCallerFailsOnScopeCancel() = withScope {
+        assertIs<CancellationException>(failureOnScopeCancel(packet, it))
+    }
+
+    @Test
+    fun jsonRpcHeaderWaitingCallerFailsOnScopeCancel() = withScope {
+        assertIs<ClosedByteChannelException>(failureOnScopeCancel(header, it))
+    }
+
+    @Test
+    fun jsonRpcLineWaitingCallerFailsOnScopeCancel() = withScope {
+        assertIs<ClosedByteChannelException>(failureOnScopeCancel(line, it))
+    }
 
     @Test
     fun packetWaitingCallerGetsTransportFailureOnClose() = waitingCallerOnClose(packet)
@@ -255,11 +281,9 @@ class CancelMidWriteJvmTest {
 
     /** Closing returns behind a stalled write, and ends the write and the queued messages. */
     private fun closeWhileSendStalled(transport: Transport) = withScope { scope ->
-        val clientScope =
-            CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext.job))
         val (serverOut, clientIn) = createPipe()
         val (clientOut, serverIn) = createPipe()
-        val client = transport.connect(clientScope, clientIn, clientOut)
+        val client = transport.connect(scope, clientIn, clientOut)
         val service = Service()
         val open = MutableStateFlow(true)
         transport.connect(scope, serverIn.passThrough(scope, open = open), serverOut)
@@ -274,9 +298,42 @@ class CancelMidWriteJvmTest {
         cancelAll(running + large)
 
         withTimeout(TIMEOUT) { (client as SuspendCloseable).close() }
-        // The JSON-RPC receive loop runs until its input ends, not until the connection closes.
-        serverOut.close(null)
-        awaitCondition { clientScope.coroutineContext.job.children.none() }
+        val sendLock = field(field(client, "writer"), "sendLock") as Mutex
+        awaitCondition { !sendLock.isLocked }
+    }
+
+    /**
+     * The peer ends its output without reading, and the connection is never closed. A cancelled
+     * write that is still stalled does not keep the connection's scope from completing.
+     */
+    private fun scopeCompletesWhileSendStalled(transport: Transport) = withScope { scope ->
+        withTimeout(TIMEOUT) {
+            coroutineScope {
+                val (serverOut, clientIn) = createPipe()
+                val (clientOut, _) = createPipe()
+                val client = transport.connect(this, clientIn, clientOut)
+                val stub = client.defaultChannel().toStub<CancelTestService, String>()
+                val large = scope.launch { stub.blockForever(LARGE) }
+                awaitCondition { clientOut.isFull }
+                cancelAll(listOf(large))
+                serverOut.close(null)
+            }
+        }
+    }
+
+    /** The connection's scope is cancelled while a caller outside it waits for its write. */
+    private suspend fun failureOnScopeCancel(transport: Transport, scope: CoroutineScope): Any? {
+        val clientScope = CoroutineScope(Dispatchers.Default + Job())
+        val (_, clientIn) = createPipe()
+        val (clientOut, _) = createPipe()
+        val stub = transport.connect(clientScope, clientIn, clientOut).defaultChannel()
+            .toStub<CancelTestService, String>()
+        val large = scope.async {
+            runCatching { stub.finishesQuickly(LARGE) }.exceptionOrNull()
+        }
+        awaitCondition { clientOut.isFull }
+        clientScope.cancel()
+        return withTimeout(TIMEOUT) { large.await() }
     }
 
     /** Control: a caller still waiting for its write sees the exception of the closed pipe. */

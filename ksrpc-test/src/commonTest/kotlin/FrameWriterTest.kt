@@ -24,6 +24,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertSame
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -41,9 +42,14 @@ class FrameWriterTest {
         val writer = FrameWriter(connection)
         val written = mutableListOf<String>()
         val peerReads = CompletableDeferred<Unit>()
+        val cancelWritten = CompletableDeferred<Unit>()
 
+        val sendCancel: suspend () -> Unit = {
+            writer.write { written += "cancel" }
+            cancelWritten.complete(Unit)
+        }
         val started = launchNow {
-            writer.write(onSentAfterCancel = { writer.write { written += "cancel" } }) {
+            writer.write(onSentAfterCancel = sendCancel) {
                 written += "start"
                 peerReads.await()
                 written += "end"
@@ -58,7 +64,7 @@ class FrameWriterTest {
         assertEquals(listOf("start"), written)
 
         peerReads.complete(Unit)
-        withTimeout(TIMEOUT) { connection.coroutineContext.job.children.forEach { it.join() } }
+        withTimeout(TIMEOUT) { cancelWritten.await() }
         writer.write { written += "next" }
         assertEquals(listOf("start", "end", "cancel", "next"), written)
         connection.coroutineContext.job.cancelAndJoin()
@@ -84,13 +90,26 @@ class FrameWriterTest {
 
         writer.close()
         withTimeout(TIMEOUT) {
-            connection.coroutineContext.job.children.forEach { it.join() }
             // Takes its turn after the others, so it returns only if none of them holds the lock.
             writer.write { }
         }
         assertEquals(true, queuedEnded)
         assertEquals(false, sentAfterCancel)
         connection.coroutineContext.job.cancelAndJoin()
+    }
+
+    @Test
+    fun stalledWriteEndsWithTheScope() = runBlockingUnit {
+        val connection = CoroutineScope(coroutineContext + Job())
+        val writer = FrameWriter(connection)
+        val started = launchNow { writer.write { awaitCancellation() } }
+        withTimeout(TIMEOUT) {
+            started.cancelAndJoin()
+            // The scope does not wait for the write.
+            (connection.coroutineContext.job as CompletableJob).complete()
+            connection.coroutineContext.job.join()
+            writer.write { }
+        }
     }
 
     @Test
