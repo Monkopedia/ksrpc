@@ -126,10 +126,13 @@ val dokkaAssets = rootProject.file("dokka/assets").listFiles()?.toList().orEmpty
 val dokkaStyleSheets = rootProject.file("dokka/styles").listFiles()?.toList().orEmpty()
 
 val processedGuidesDir = layout.buildDirectory.dir("dokka-guides")
+// Install snippets have to name a version that can be resolved from Maven Central.
+val guidesVersion = version.toString().takeUnless { it.endsWith("-SNAPSHOT") }
+    ?: property("releasedVersion").toString()
 val processDokkaGuides = tasks.register<Copy>("processDokkaGuides") {
     from("dokka/guides")
     into(processedGuidesDir)
-    filter { it.replace("\$KSRPC_VERSION", project.version.toString()) }
+    filter { it.replace("\$KSRPC_VERSION", guidesVersion) }
 }
 
 dokka {
