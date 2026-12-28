@@ -24,6 +24,9 @@ import com.monkopedia.ksrpc.channels.CallData
 import com.monkopedia.ksrpc.channels.CancellationSupport
 import com.monkopedia.ksrpc.channels.registerDefault
 import com.monkopedia.ksrpc.internal.HostSerializedChannelImpl
+import com.monkopedia.ksrpc.jsonrpc.JsonRpcCancellationConvention
+import com.monkopedia.ksrpc.jsonrpc.internal.JsonRpcWriterBase
+import com.monkopedia.ksrpc.jsonrpc.internal.jsonHeader
 import com.monkopedia.ksrpc.packets.internal.PacketCallId
 import com.monkopedia.ksrpc.sockets.asConnection
 import java.util.concurrent.Executors
@@ -42,6 +45,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.serializer
@@ -136,6 +140,58 @@ class ConcurrentRegistrationJvmTest {
     }
 
     /**
+     * Regression test for issue #333: JSON-RPC requests that arrive together register their
+     * handlers from several threads, and a handler lost from the map keeps running after its
+     * caller cancels. Repeated because a single round often loses none.
+     */
+    @Test
+    fun jsonRpcCancelReachesEveryConcurrentHandler() = bounded {
+        val env = ksrpcEnvironment { errorListener = ErrorListener { } }
+        repeat(CANCEL_ROUNDS) { round ->
+            val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+            val (serverOut, clientIn) = createPipe()
+            val (clientOut, serverIn) = createPipe()
+            val (server, client) = listOf(serverIn to serverOut, clientIn to clientOut).map {
+                JsonRpcWriterBase(
+                    scope,
+                    scope.coroutineContext,
+                    env,
+                    it.jsonHeader(env),
+                    JsonRpcCancellationConvention.Lsp
+                )
+            }
+            val started = AtomicInteger()
+            val allStarted = CompletableDeferred<Unit>()
+            val stopped = AtomicInteger()
+            server.registerDefault<ConcurrentRegistrationBlocking, String>(
+                object : ConcurrentRegistrationBlocking {
+                    override suspend fun block(value: String): String {
+                        if (started.incrementAndGet() == IN_FLIGHT) allStarted.complete(Unit)
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            stopped.incrementAndGet()
+                        }
+                    }
+                }
+            )
+            val stub = client.defaultChannel().toStub<ConcurrentRegistrationBlocking, String>()
+            try {
+                val calls = List(IN_FLIGHT) { i -> scope.launch { stub.block("$i") } }
+                allStarted.await()
+                calls.forEach { it.cancel() }
+                withTimeoutOrNull(CANCEL_TIMEOUT_MS) {
+                    while (stopped.get() != IN_FLIGHT) delay(1)
+                }
+                val running = IN_FLIGHT - stopped.get()
+                assertEquals(0, running, "round $round: handlers still running after cancel")
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    /**
      * Regression test for issue #308: closing a connection with many handlers in flight
      * cancels them, and each one unregisters itself from another thread while close() is
      * still cancelling the rest. close() must neither throw nor stop partway.
@@ -180,5 +236,7 @@ class ConcurrentRegistrationJvmTest {
         const val TIMEOUT_MS = 10_000L
         const val IN_FLIGHT = 300
         const val CLOSE_ROUNDS = 5
+        const val CANCEL_ROUNDS = 30
+        const val CANCEL_TIMEOUT_MS = 2_000L
     }
 }
