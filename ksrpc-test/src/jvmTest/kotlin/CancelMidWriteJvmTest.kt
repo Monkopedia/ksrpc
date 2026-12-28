@@ -37,7 +37,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -147,9 +146,12 @@ class CancelMidWriteJvmTest {
     fun jsonRpcLineScopeCompletesWhileSendStalled() = scopeCompletesWhileSendStalled(line)
 
     @Test
-    fun packetWaitingCallerFailsOnScopeCancel() = withScope {
-        assertIs<CancellationException>(failureOnScopeCancel(packet, it))
-    }
+    fun jsonRpcHeaderWaitingWriteOutlivesTheScope() =
+        waitingWriteOutlivesTheScope(header) { it.jsonHeader(env) }
+
+    @Test
+    fun jsonRpcLineWaitingWriteOutlivesTheScope() =
+        waitingWriteOutlivesTheScope(line) { it.jsonLine(env) }
 
     @Test
     fun jsonRpcHeaderWaitingCallerFailsOnScopeCancel() = withScope {
@@ -319,6 +321,39 @@ class CancelMidWriteJvmTest {
                 serverOut.close(null)
             }
         }
+    }
+
+    /**
+     * The peer ends its output but still reads, so the connection's scope completes. A caller
+     * outside it that is still waiting for its write is not affected.
+     */
+    private fun waitingWriteOutlivesTheScope(
+        transport: Transport,
+        reader: (Pair<ByteReadChannel, ByteWriteChannel>) -> JsonRpcTransformer
+    ) = withScope { scope ->
+        val clientJob = Job()
+        val (serverOut, clientIn) = createPipe()
+        val (clientOut, serverIn) = createPipe()
+        val client = transport.connect(
+            CoroutineScope(Dispatchers.Default + clientJob),
+            clientIn,
+            clientOut
+        ) as JsonRpcWriterBase
+        val sending = scope.async {
+            client.execute("n0", JsonPrimitive(LARGE), true, null)
+            client.execute("n1", JsonPrimitive(1), true, null)
+        }
+        awaitCondition { clientOut.isFull }
+        serverOut.close(null)
+        clientJob.complete()
+        withTimeout(TIMEOUT) { clientJob.join() }
+
+        val received = reader(serverIn to serverOut)
+        val methods = withTimeout(TIMEOUT) {
+            List(2) { (received.receive() as JsonObject).getValue("method").jsonPrimitive.content }
+        }
+        assertEquals(listOf("n0", "n1"), methods)
+        withTimeout(TIMEOUT) { sending.await() }
     }
 
     /** The connection's scope is cancelled while a caller outside it waits for its write. */

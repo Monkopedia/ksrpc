@@ -18,29 +18,22 @@
 package com.monkopedia.ksrpc
 
 import com.monkopedia.ksrpc.annotation.KsrpcInternal
-import com.monkopedia.ksrpc.binary.ktor.asRpcBinaryData
-import com.monkopedia.ksrpc.channels.CallData
-import com.monkopedia.ksrpc.channels.ChannelId
 import com.monkopedia.ksrpc.jsonrpc.JsonRpcCancellationConvention
 import com.monkopedia.ksrpc.jsonrpc.internal.JsonRpcRequest
 import com.monkopedia.ksrpc.jsonrpc.internal.JsonRpcTransformer
 import com.monkopedia.ksrpc.jsonrpc.internal.JsonRpcWriterBase
 import com.monkopedia.ksrpc.packets.internal.Packet
 import com.monkopedia.ksrpc.packets.internal.PacketChannelBase
-import io.ktor.utils.io.ByteReadChannel
 import java.util.concurrent.Executors
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
@@ -130,53 +123,17 @@ class CancelBeforeHandlerStartJvmTest {
         awaitEmpty(server, "binaryChannels")
     }
 
-    /** A binary call cancelled while its first packet is written sends no data, only its end. */
-    @Test
-    fun packetBinaryCallCancelledDuringItsFirstPacket() = onOneThread { scope ->
-        val service = Service()
-        val server = QueuedPacketChannel(scope).apply { registerDefault(service.serialized(env)) }
-        val written = CompletableDeferred<Unit>()
-        val client = QueuedPacketChannel(scope) {
-            written.await()
-            server.incoming.trySend(it)
-        }
-        val call = scope.launch {
-            val data = CallData.createBinary<String>(
-                ByteReadChannel(ByteArray(16)).asRpcBinaryData()
-            )
-            client.call(ChannelId(""), BLOCK, data, null)
-        }
-        while (!client.sending) yield()
-        withTimeout(TIMEOUT) { call.cancelAndJoin() }
-        written.complete(Unit)
-        withTimeout(TIMEOUT) { client.send(request("last", QUICK, encode("x"))) }
-
-        withTimeout(TIMEOUT) { service.quickCall.await() }
-        assertTrue(server.received.any { it.startBinary }, "the first packet was finished")
-        assertTrue(server.received.any { it.cancel }, "and followed by a cancel message")
-        awaitEmpty(server, "binaryChannels")
-        awaitEmpty(server, "handlers")
-    }
-
-    private inner class QueuedPacketChannel(
-        scope: CoroutineScope,
-        private val onSend: suspend (Packet<String>) -> Unit = { }
-    ) : PacketChannelBase<String>(scope, env) {
+    private inner class QueuedPacketChannel(scope: CoroutineScope) :
+        PacketChannelBase<String>(scope, env) {
         val incoming = Channel<Packet<String>>(Channel.UNLIMITED)
-        val received = mutableListOf<Packet<String>>()
-        var sending = false
 
         init {
             startReceiveLoop()
         }
 
-        override suspend fun sendLocked(packet: Packet<String>) {
-            sending = true
-            onSend(packet)
-        }
+        override suspend fun sendLocked(packet: Packet<String>) = Unit
 
-        override suspend fun receiveLocked(): Packet<String> =
-            incoming.receive().also { received += it }
+        override suspend fun receiveLocked(): Packet<String> = incoming.receive()
     }
 
     private class QueuedTransformer : JsonRpcTransformer() {

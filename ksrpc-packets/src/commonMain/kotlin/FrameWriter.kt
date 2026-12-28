@@ -38,7 +38,8 @@ class FrameWriter(private val scope: CoroutineScope) {
     private val sendLock = Mutex()
 
     // Neither of these is a child of the scope's job: the scope must be able to complete while a
-    // write that nobody waits for is stalled, for example after the peer has gone.
+    // write that nobody waits for is stalled, for example after the peer has gone. A write whose
+    // caller is still waiting continues after the scope has completed.
     private val frames = CoroutineScope(scope.coroutineContext + SupervisorJob())
 
     // Runs the work that no caller waits for, so that [close] can end it.
@@ -68,10 +69,6 @@ class FrameWriter(private val scope: CoroutineScope) {
                 sendLock.unlock()
             }
         }
-        if (!job.isCompleted) {
-            val scopeEnd = scope.coroutineContext[Job]?.invokeOnCompletion { job.cancel() }
-            job.invokeOnCompletion { scopeEnd?.dispose() }
-        }
         try {
             job.join()
         } catch (t: CancellationException) {
@@ -79,7 +76,7 @@ class FrameWriter(private val scope: CoroutineScope) {
                 try {
                     job.join()
                 } finally {
-                    // Only has an effect if [close] ended the wait.
+                    // Only has an effect if [close] or the end of the scope ended the wait.
                     job.cancel()
                 }
                 if (failure == null) onSentAfterCancel()
@@ -91,10 +88,14 @@ class FrameWriter(private val scope: CoroutineScope) {
 
     /**
      * Runs [block] without the caller waiting for it. It starts on this thread, so a [write] in
-     * it takes its place in the order before this returns.
+     * it takes its place in the order before this returns. It ends when the scope does.
      */
     fun launchDetached(block: suspend () -> Unit) {
-        detached.launch(start = CoroutineStart.UNDISPATCHED) { block() }
+        val job = detached.launch(start = CoroutineStart.UNDISPATCHED) { block() }
+        if (!job.isCompleted) {
+            val scopeEnd = scope.coroutineContext[Job]?.invokeOnCompletion { job.cancel() }
+            job.invokeOnCompletion { scopeEnd?.dispose() }
+        }
     }
 
     /**
