@@ -155,7 +155,7 @@ class CancelDuringSendJvmTest {
         assertFalse(cancelMarker in wire, "a cancel was sent for a request that was not")
     }
 
-    /** Control: once the server runs the calls, cancelling them does send a cancel message. */
+    /** Control: once the server runs the calls, cancelling each one sends a cancel message. */
     private fun cancelledAfterSend(connect: Connect, cancelMarker: String) = withScope { scope ->
         val (serverOut, clientIn) = createPipe()
         val (clientOut, serverIn) = createPipe()
@@ -169,11 +169,12 @@ class CancelDuringSendJvmTest {
         awaitCondition { service.started.get() == CALLS }
 
         cancelAll(calls)
-        awaitCondition { service.cancelled.get() == CALLS }
         assertEquals("len:3", withTimeout(TIMEOUT) { stub.finishesQuickly("abc") })
         assertEquals(0, pending(client))
+        // Each caller sends its cancel message before it returns, so all of them are on the
+        // wire ahead of the later call.
+        assertEquals(CALLS, wire.split(cancelMarker).size - 1, "cancel messages sent")
         assertTrue("blockForever" in wire)
-        assertTrue(cancelMarker in wire)
     }
 
     private fun sendFails(connect: (CoroutineScope) -> SingleChannelConnection<String>) =
@@ -189,15 +190,10 @@ class CancelDuringSendJvmTest {
 
     private class BlockingService : CancelTestService {
         val started = AtomicInteger()
-        val cancelled = AtomicInteger()
 
         override suspend fun blockForever(value: String): String {
             started.incrementAndGet()
-            try {
-                awaitCancellation()
-            } finally {
-                cancelled.incrementAndGet()
-            }
+            awaitCancellation()
         }
 
         override suspend fun finishesQuickly(value: String): String = "len:${value.length}"
