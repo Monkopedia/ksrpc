@@ -21,8 +21,14 @@ import com.monkopedia.ksrpc.annotation.KsError
 import com.monkopedia.ksrpc.annotation.KsMethod
 import com.monkopedia.ksrpc.annotation.KsService
 import com.monkopedia.ksrpc.annotation.KsrpcInternal
+import com.monkopedia.ksrpc.channels.CallData
+import com.monkopedia.ksrpc.channels.ChannelId
+import com.monkopedia.ksrpc.channels.RpcCallId
+import com.monkopedia.ksrpc.channels.SerializedChannel
+import com.monkopedia.ksrpc.internal.HostSerializedChannelImpl
 import com.monkopedia.ksrpc.ktor.DEFAULT_KSRPC_ERROR_CODE_TO_HTTP_STATUS
 import com.monkopedia.ksrpc.ktor.KSRPC_ERROR_CODE_HEADER
+import com.monkopedia.ksrpc.ktor.KSRPC_ERROR_MESSAGE_HEADER
 import com.monkopedia.ksrpc.ktor.asHttpChannelClient
 import com.monkopedia.ksrpc.ktor.serveHttp
 import com.monkopedia.ksrpc.serialized
@@ -287,6 +293,78 @@ class HttpTypedErrorRoutingTest {
                     val otherShape = runCatching { stub.otherShape("seed") }.exceptionOrNull()
                     assertIs<HttpInitError>(otherShape, "other-shape: got $otherShape")
                     assertEquals("other", otherShape.reason)
+                } finally {
+                    httpClient.close()
+                }
+            },
+            isWebsocket = false
+        )
+    }
+
+    /**
+     * A message containing CRLF cannot be sent as-is in a header (#311); the typed error
+     * must still reach the client with its payload unchanged.
+     */
+    @Test
+    fun typedErrorWithCrlfInMessageRoundTrips() = runBlockingUnit {
+        val service = object : HttpTypedErrorService {
+            override suspend fun init(input: String): String =
+                throw HttpInitError(retry = true, reason = "line1\r\nline2")
+
+            override suspend fun missingOnly(input: String): String = "ok"
+        }
+        val env = ksrpcEnvironment { }
+        httpTest(
+            serve = {
+                serveHttp("/", service.serialized(env), env)
+            },
+            test = { port ->
+                val httpClient = HttpClient()
+                try {
+                    val stub = httpClient.asHttpChannelClient(
+                        baseUrl = "http://localhost:$port/",
+                        env = env
+                    ).defaultChannel().toStub<HttpTypedErrorService, String>()
+                    val error = runCatching { stub.init("seed") }.exceptionOrNull()
+                    assertIs<HttpInitError>(error, "got $error")
+                    assertEquals("line1\r\nline2", error.reason)
+                } finally {
+                    httpClient.close()
+                }
+            },
+            isWebsocket = false
+        )
+    }
+
+    /**
+     * An exception thrown by the hosted channel itself, rather than returned as a
+     * [CallData.Error], also reports its code and message (#311). Besides CR and LF, the
+     * message has NUL, DEL and leading whitespace, which are also rejected in a header value.
+     */
+    @Test
+    fun channelFailureWithUnsafeMessageKeepsCodeAndMessage() = runBlockingUnit {
+        val env = ksrpcEnvironment { }
+        val host = HostSerializedChannelImpl(env)
+        val channel = object : SerializedChannel<String> by host {
+            override suspend fun call(
+                channelId: ChannelId,
+                endpoint: String,
+                data: CallData<String>,
+                callId: RpcCallId?
+            ): CallData<String> =
+                throw KsrpcException(code = 100, message = "\n line1\r\nline2\u0000a\u007Fb")
+        }
+        httpTest(
+            serve = {
+                serveHttp("/", channel, env)
+            },
+            test = { port ->
+                val httpClient = HttpClient()
+                try {
+                    val raw: HttpResponse = httpClient.post("http://localhost:$port/call/init")
+                    assertEquals(HttpStatusCode.InternalServerError, raw.status)
+                    assertEquals("100", raw.headers[KSRPC_ERROR_CODE_HEADER])
+                    assertEquals("line1  line2 a b", raw.headers[KSRPC_ERROR_MESSAGE_HEADER])
                 } finally {
                     httpClient.close()
                 }
