@@ -1,0 +1,120 @@
+/*
+ * Copyright (C) 2026 Jason Monk <monkopedia@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+@file:OptIn(KsrpcInternal::class)
+
+package com.monkopedia.ksrpc
+
+import com.monkopedia.ksrpc.annotation.KsrpcInternal
+import com.monkopedia.ksrpc.packets.internal.FrameWriter
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertSame
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+
+class FrameWriterTest {
+
+    @Test
+    fun cancelledWriteIsFinishedInOrder() = runBlockingUnit {
+        val connection = CoroutineScope(coroutineContext + Job())
+        val writer = FrameWriter(connection)
+        val written = mutableListOf<String>()
+        val peerReads = CompletableDeferred<Unit>()
+
+        val started = launchNow {
+            writer.write(onSentAfterCancel = { writer.write { written += "cancel" } }) {
+                written += "start"
+                peerReads.await()
+                written += "end"
+            }
+        }
+        val waiting = launchNow { writer.write { written += "waiting" } }
+        // Both return although the first frame cannot be finished yet.
+        withTimeout(TIMEOUT) {
+            started.cancelAndJoin()
+            waiting.cancelAndJoin()
+        }
+        assertEquals(listOf("start"), written)
+
+        peerReads.complete(Unit)
+        withTimeout(TIMEOUT) { connection.coroutineContext.job.children.forEach { it.join() } }
+        writer.write { written += "next" }
+        assertEquals(listOf("start", "end", "cancel", "next"), written)
+        connection.coroutineContext.job.cancelAndJoin()
+    }
+
+    @Test
+    fun closeEndsWritesNobodyWaitsFor() = runBlockingUnit {
+        val connection = CoroutineScope(coroutineContext + Job())
+        val writer = FrameWriter(connection)
+        var sentAfterCancel = false
+        val started = launchNow {
+            writer.write(onSentAfterCancel = { sentAfterCancel = true }) { awaitCancellation() }
+        }
+        var queuedEnded = false
+        writer.launchDetached {
+            try {
+                writer.write { }
+            } finally {
+                queuedEnded = true
+            }
+        }
+        withTimeout(TIMEOUT) { started.cancelAndJoin() }
+
+        writer.close()
+        withTimeout(TIMEOUT) {
+            connection.coroutineContext.job.children.forEach { it.join() }
+            // Takes its turn after the others, so it returns only if none of them holds the lock.
+            writer.write { }
+        }
+        assertEquals(true, queuedEnded)
+        assertEquals(false, sentAfterCancel)
+        connection.coroutineContext.job.cancelAndJoin()
+    }
+
+    @Test
+    fun failureReachesTheCallerOnly() = runBlockingUnit {
+        val connection = CoroutineScope(coroutineContext + Job())
+        val writer = FrameWriter(connection)
+        val failure = IllegalStateException("failed on purpose")
+        assertSame(
+            failure,
+            assertFailsWith<IllegalStateException> {
+                writer.write { throw failure }
+            }
+        )
+        assertEquals(true, connection.coroutineContext.job.isActive)
+        var written = false
+        writer.write { written = true }
+        assertEquals(true, written)
+        connection.coroutineContext.job.cancelAndJoin()
+    }
+
+    private fun CoroutineScope.launchNow(block: suspend () -> Unit) =
+        launch(start = CoroutineStart.UNDISPATCHED) { block() }
+
+    private companion object {
+        const val TIMEOUT = 5_000L
+    }
+}
