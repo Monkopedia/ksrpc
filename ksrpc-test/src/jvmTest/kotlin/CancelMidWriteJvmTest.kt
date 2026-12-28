@@ -24,6 +24,8 @@ import com.monkopedia.ksrpc.jsonrpc.internal.JsonRpcTransformer
 import com.monkopedia.ksrpc.jsonrpc.internal.JsonRpcWriterBase
 import com.monkopedia.ksrpc.jsonrpc.internal.jsonHeader
 import com.monkopedia.ksrpc.jsonrpc.internal.jsonLine
+import com.monkopedia.ksrpc.packets.internal.Packet
+import com.monkopedia.ksrpc.packets.internal.PacketChannelBase
 import com.monkopedia.ksrpc.sockets.asConnection
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.ByteReadChannel
@@ -37,7 +39,9 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -164,6 +168,20 @@ class CancelMidWriteJvmTest {
     }
 
     @Test
+    fun packetMessagesSentWhileCancelled() = messagesSentWhileCancelled(packet) { client, name ->
+        @Suppress("UNCHECKED_CAST")
+        (client as PacketChannelBase<String>).send(
+            Packet(input = true, id = "", messageId = name, endpoint = name, data = "{}")
+        )
+    }
+
+    @Test
+    fun jsonRpcHeaderMessagesSentWhileCancelled() = messagesSentWhileCancelled(header, ::notify)
+
+    @Test
+    fun jsonRpcLineMessagesSentWhileCancelled() = messagesSentWhileCancelled(line, ::notify)
+
+    @Test
     fun packetWaitingCallerGetsTransportFailureOnClose() = waitingCallerOnClose(packet)
 
     @Test
@@ -248,6 +266,37 @@ class CancelMidWriteJvmTest {
             List(6) { (received.receive() as JsonObject).getValue("method").jsonPrimitive.content }
         }
         assertEquals(List(6) { "n$it" }, methods)
+    }
+
+    /** A cancelled coroutine sends two small messages from its `finally` block. */
+    private fun messagesSentWhileCancelled(
+        transport: Transport,
+        send: suspend (SingleChannelConnection<String>, String) -> Unit
+    ) = withScope { scope ->
+        val (_, clientIn) = createPipe()
+        val (clientOut, serverIn) = createPipe()
+        val client = transport.connect(scope, clientIn, clientOut)
+        var finished = false
+        val caller = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                send(client, "shutdown")
+                send(client, "exit")
+                finished = true
+            }
+        }
+        cancelAll(listOf(caller))
+
+        val wire = StringBuffer()
+        serverIn.passThrough(scope, wire)
+        awaitCondition { wire.count("shutdown") > 0 }
+        assertTrue(finished, "the rest of the finally block was skipped")
+        awaitCondition { wire.count("exit") > 0 }
+    }
+
+    private suspend fun notify(client: SingleChannelConnection<String>, method: String) {
+        (client as JsonRpcWriterBase).execute(method, JsonPrimitive(1), true, null)
     }
 
     /**

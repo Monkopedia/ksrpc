@@ -70,7 +70,9 @@ class FrameWriter(private val scope: CoroutineScope) {
             }
         }
         try {
-            job.join()
+            // Joining throws in a cancelled caller even if the write is done, which would stop
+            // cleanup code after its first message.
+            if (!job.isCompleted) job.join()
         } catch (t: CancellationException) {
             launchDetached {
                 try {

@@ -130,6 +130,28 @@ class FrameWriterTest {
         connection.coroutineContext.job.cancelAndJoin()
     }
 
+    @Test
+    fun cancelledCallerGetsTheResultOfAFinishedWrite() = runBlockingUnit {
+        val connection = CoroutineScope(coroutineContext + Job())
+        val writer = FrameWriter(connection)
+        val failure = IllegalStateException("failed on purpose")
+        val written = mutableListOf<String>()
+        var thrown: Throwable? = null
+        val caller = launchNow {
+            try {
+                awaitCancellation()
+            } finally {
+                writer.write { written += "first" }
+                thrown = runCatching { writer.write { throw failure } }.exceptionOrNull()
+                writer.write { written += "last" }
+            }
+        }
+        withTimeout(TIMEOUT) { caller.cancelAndJoin() }
+        assertEquals(listOf("first", "last"), written)
+        assertSame(failure, thrown)
+        connection.coroutineContext.job.cancelAndJoin()
+    }
+
     private fun CoroutineScope.launchNow(block: suspend () -> Unit) =
         launch(start = CoroutineStart.UNDISPATCHED) { block() }
 
