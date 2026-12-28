@@ -30,8 +30,13 @@ class MultiChannel<T> {
     private var closeException: Throwable? = null
     private val lock = Mutex()
     private val pending = mutableMapOf<String, CompletableDeferred<T>>()
-    private val cancelled = mutableSetOf<String>()
     private val id = atomic(1)
+
+    // Highest id passed to [cancelPending]. Ids are issued in increasing order from 1 (until
+    // the counter overflows), so every id from 1 up to this one has been issued. One number,
+    // rather than a set of cancelled ids: a remote that honours a cancellation sends no
+    // response, so nothing would clear the set.
+    private var highestCancelled = 0
 
     private fun checkClosed() {
         if (isClosed) {
@@ -44,14 +49,14 @@ class MultiChannel<T> {
             if (isClosed) {
                 return@withLock
             }
-            // Cancelled receivers leave a tombstone so a late response from the other side
-            // is silently dropped rather than raising the "no pending receiver" error: the
-            // caller has explicitly disowned this id via [cancelPending].
-            if (cancelled.remove(id)) {
-                return@withLock
-            }
             val pendingItem = pending.remove(id)
             if (pendingItem == null) {
+                // A response to a call that was cancelled is late, not an error. This also
+                // drops any duplicate response at or below [highestCancelled], which cannot
+                // be told apart from a late one.
+                if (id.toIntOrNull() in 1..highestCancelled) {
+                    return@withLock
+                }
                 error("No pending receiver for $id and $response")
             }
             pendingItem.complete(response)
@@ -68,12 +73,10 @@ class MultiChannel<T> {
         cause: CancellationException = CancellationException("Pending call cancelled")
     ) {
         lock.withLock {
-            val removed = pending.remove(id)
-            removed?.completeExceptionally(cause)
-            // Mark as cancelled so a late-arriving response from the remote side is dropped
-            // instead of raising. We always set the tombstone, even if there was no pending
-            // entry — the caller may have cancelled before the receive was allocated.
-            cancelled.add(id)
+            pending.remove(id)?.completeExceptionally(cause)
+            // Recorded even if nothing was pending: a response can arrive just before this
+            // runs, and the remote may still answer the cancellation with a second one.
+            highestCancelled = maxOf(highestCancelled, id.toInt())
         }
     }
 
@@ -109,7 +112,6 @@ class MultiChannel<T> {
                 it.completeExceptionally(t ?: CancellationException("Closing MultiChannel"))
             }
             pending.clear()
-            cancelled.clear()
         }
     }
 }
