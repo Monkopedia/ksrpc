@@ -123,6 +123,23 @@ class CancelBeforeHandlerStartJvmTest {
         awaitEmpty(server, "binaryChannels")
     }
 
+    /** The caller of a service close is often cancelled, but the service must be closed. */
+    @Test
+    fun packetServiceCloseRunsDespiteCancel() = onOneThread { scope ->
+        val service = Service()
+        val server = QueuedPacketChannel(scope).apply { registerDefault(service.serialized(env)) }
+        repeat(CALLS) {
+            val id = server.registerHost(service.serialized(env)).id
+            server.incoming.trySend(request("$it", "", "{}", id = id))
+            server.incoming.trySend(cancel("$it", id = id))
+        }
+        server.incoming.trySend(request("last", QUICK, encode("x")))
+
+        withTimeout(TIMEOUT) { service.quickCall.await() }
+        awaitEmpty(server, "handlers")
+        assertEquals(CALLS, service.closed, "services closed")
+    }
+
     private inner class QueuedPacketChannel(scope: CoroutineScope) :
         PacketChannelBase<String>(scope, env) {
         val incoming = Channel<Packet<String>>(Channel.UNLIMITED)
@@ -150,6 +167,7 @@ class CancelBeforeHandlerStartJvmTest {
 
     private class Service : CancelTestService {
         var running = 0
+        var closed = 0
         val quickCall = CompletableDeferred<Unit>()
 
         override suspend fun blockForever(value: String): String {
@@ -164,6 +182,10 @@ class CancelBeforeHandlerStartJvmTest {
         override suspend fun finishesQuickly(value: String): String {
             quickCall.complete(Unit)
             return value
+        }
+
+        override suspend fun close() {
+            closed++
         }
     }
 
@@ -182,20 +204,21 @@ class CancelBeforeHandlerStartJvmTest {
         messageId: String,
         endpoint: String,
         data: String,
-        startBinary: Boolean = false
+        startBinary: Boolean = false,
+        id: String = ""
     ) = Packet(
         input = true,
         startBinary = startBinary,
-        id = "",
+        id = id,
         messageId = messageId,
         endpoint = endpoint,
         data = data
     )
 
-    private fun cancel(messageId: String) = Packet(
+    private fun cancel(messageId: String, id: String = "") = Packet(
         input = true,
         cancel = true,
-        id = "",
+        id = id,
         messageId = messageId,
         endpoint = "",
         data = "{}"

@@ -106,6 +106,11 @@ abstract class PacketChannelBase<T>(
     private val handlersLock = SynchronizedObject()
     private val handlers = mutableMapOf<PacketCallId, Job>()
 
+    // Handler jobs of incoming service closes, also guarded by [handlersLock]. A cancel frame
+    // does not stop these: the caller of a close is often cancelled already, so one directly
+    // follows the close, but the service must be closed anyway. Closing the connection does.
+    private val closeHandlers = mutableSetOf<Job>()
+
     init {
         scope.launch {
             withContext(context) {
@@ -214,7 +219,14 @@ abstract class PacketChannelBase<T>(
                 unregisterHandler(callId)
             }
         }
-        registerHandler(callId, handlerJob)
+        if (p.isServiceClose) {
+            synchronized(handlersLock) { closeHandlers.add(handlerJob) }
+            handlerJob.invokeOnCompletion {
+                synchronized(handlersLock) { closeHandlers.remove(handlerJob) }
+            }
+        } else {
+            registerHandler(callId, handlerJob)
+        }
         handlerJob.start()
     }
 
@@ -421,7 +433,12 @@ abstract class PacketChannelBase<T>(
         data: CallData<T>,
         callId: RpcCallId?
     ): CallData<T> {
-        val (messageId, response) = multiChannel.allocateReceiveString()
+        val (messageId, response) = if (endpoint.isEmpty()) {
+            // A service close is sent even if its caller is already cancelled.
+            withContext(NonCancellable) { multiChannel.allocateReceiveString() }
+        } else {
+            multiChannel.allocateReceiveString()
+        }
         val wireCallId = PacketCallId(channelId.id, messageId)
         env.logger.debug(
             "SerializedChannel",
@@ -429,8 +446,9 @@ abstract class PacketChannelBase<T>(
         )
         val wireCtx = coroutineContext[WireContextMap]?.values
         val packet = try {
-            // A call cancelled before its request starts being written sends nothing. Once it
-            // has started, the request is finished and then followed by a cancel frame.
+            // A call cancelled before its request starts being written sends nothing, unless it
+            // closes a service. Once it has started, the request is finished and then followed
+            // by a cancel frame.
             scope.sendPacket(
                 true,
                 channelId.id,
@@ -477,7 +495,10 @@ abstract class PacketChannelBase<T>(
             writer.close()
             multiChannel.close()
             val handlerJobs = synchronized(handlersLock) {
-                handlers.values.toList().also { handlers.clear() }
+                (handlers.values + closeHandlers).also {
+                    handlers.clear()
+                    closeHandlers.clear()
+                }
             }
             handlerJobs.forEach {
                 it.cancel(CancellationException("PacketChannel closed"))
@@ -508,22 +529,16 @@ abstract class PacketChannelBase<T>(
         val emptyData = env.serialization.createCallData(Unit.serializer(), Unit).readSerialized()
         // Another call's frame may be holding up the queue, and the cancelled caller must not
         // wait for it.
-        writer.launchDetached {
-            try {
-                send(
-                    Packet(
-                        input = true,
-                        cancel = true,
-                        id = callId.channelId,
-                        messageId = callId.messageId,
-                        endpoint = "",
-                        data = emptyData
-                    )
-                )
-            } catch (t: Throwable) {
-                env.logger.debug("PacketChannel", "Ignoring failure sending cancel frame", t)
-            }
-        }
+        sendDetached(
+            Packet(
+                input = true,
+                cancel = true,
+                id = callId.channelId,
+                messageId = callId.messageId,
+                endpoint = "",
+                data = emptyData
+            )
+        )
     }
 
     override fun registerHandler(callId: RpcCallId, job: Job) {
@@ -647,8 +662,32 @@ abstract class PacketChannelBase<T>(
 
     suspend fun send(packet: Packet<T>) = send(packet, onSentAfterCancel = {})
 
-    private suspend fun send(packet: Packet<T>, onSentAfterCancel: suspend () -> Unit) =
-        writer.write(onSentAfterCancel) { sendLocked(packet) }
+    private suspend fun send(packet: Packet<T>, onSentAfterCancel: suspend () -> Unit) {
+        var started = false
+        try {
+            writer.write(onSentAfterCancel) {
+                started = true
+                sendLocked(packet)
+            }
+        } catch (t: CancellationException) {
+            // The caller was cancelled before its turn. A service close is queued instead of
+            // dropped, or the service would stay registered until the connection closes.
+            if (!started && packet.isServiceClose) sendDetached(packet)
+            throw t
+        }
+    }
+
+    /** Queues [packet] without waiting for it. It is dropped if the connection closes first. */
+    private fun sendDetached(packet: Packet<T>) = writer.launchDetached {
+        try {
+            writer.write { sendLocked(packet) }
+        } catch (t: Throwable) {
+            env.logger.debug("PacketChannel", "Ignoring failure sending detached packet", t)
+        }
+    }
+
+    private val Packet<T>.isServiceClose: Boolean
+        get() = input && !binary && !cancel && endpoint.isEmpty()
 
     suspend fun receive(): Packet<T> = receiveLock.withLock {
         receiveLocked()
