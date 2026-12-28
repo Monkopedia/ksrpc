@@ -132,6 +132,7 @@ val guidesVersion = version.toString().takeUnless { it.endsWith("-SNAPSHOT") }
 val processDokkaGuides = tasks.register<Copy>("processDokkaGuides") {
     from("dokka/guides")
     into(processedGuidesDir)
+    inputs.property("guidesVersion", guidesVersion)
     filter { it.replace("\$KSRPC_VERSION", guidesVersion) }
 }
 
