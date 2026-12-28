@@ -195,6 +195,18 @@ class MultiChannelCoreTest {
     }
 
     @Test
+    fun testSecondResponseIsDroppedWhenFirstArrivedBeforeCancel() = runBlockingUnit {
+        val channel = MultiChannel<String>()
+        val (id, pending) = channel.allocateReceive()
+
+        channel.send(id.toString(), "value")
+        channel.cancelPending(id.toString())
+        channel.send(id.toString(), "again")
+
+        assertEquals("value", pending.await())
+    }
+
+    @Test
     fun testSendForNeverIssuedIdThrowsAfterCancel() = runBlockingUnit {
         val channel = MultiChannel<String>()
         val (id, _) = channel.allocateReceive()

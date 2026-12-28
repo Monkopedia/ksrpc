@@ -32,9 +32,10 @@ class MultiChannel<T> {
     private val pending = mutableMapOf<String, CompletableDeferred<T>>()
     private val id = atomic(1)
 
-    // Highest id cancelled while pending. Ids are issued in increasing order from 1, so every
-    // id up to this one has been issued. One number, rather than a set of cancelled ids: a
-    // remote that honours a cancellation sends no response, so nothing would clear the set.
+    // Highest id passed to [cancelPending]. Ids are issued in increasing order from 1 (until
+    // the counter overflows), so every id from 1 up to this one has been issued. One number,
+    // rather than a set of cancelled ids: a remote that honours a cancellation sends no
+    // response, so nothing would clear the set.
     private var highestCancelled = 0
 
     private fun checkClosed() {
@@ -51,8 +52,8 @@ class MultiChannel<T> {
             val pendingItem = pending.remove(id)
             if (pendingItem == null) {
                 // A response to a call that was cancelled is late, not an error. This also
-                // drops a duplicate response to a completed call at or below
-                // [highestCancelled], which cannot be told apart from a late one.
+                // drops any duplicate response at or below [highestCancelled], which cannot
+                // be told apart from a late one.
                 if (id.toIntOrNull() in 1..highestCancelled) {
                     return@withLock
                 }
@@ -72,9 +73,9 @@ class MultiChannel<T> {
         cause: CancellationException = CancellationException("Pending call cancelled")
     ) {
         lock.withLock {
-            // If nothing is pending, the response has already arrived and none is due.
-            val removed = pending.remove(id) ?: return@withLock
-            removed.completeExceptionally(cause)
+            pending.remove(id)?.completeExceptionally(cause)
+            // Recorded even if nothing was pending: a response can arrive just before this
+            // runs, and the remote may still answer the cancellation with a second one.
             highestCancelled = maxOf(highestCancelled, id.toInt())
         }
     }
