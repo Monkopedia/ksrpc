@@ -245,18 +245,24 @@ class JsonRpcWriterBase(
         )
         val wireCtx = coroutineContext[WireContextMap]
         val requestJson = injectContext(json.encodeToJsonElement(request), wireCtx, message)
-        comm.send(requestJson)
-        if (pending == null || wireId == null) return null
+        if (pending == null || wireId == null) {
+            comm.send(requestJson)
+            return null
+        }
         val callId = JsonRpcCallId(JsonPrimitive(wireId))
         val response = try {
+            // If this throws, no cancel notification is sent: the request was normally never
+            // written, and a notification would have to wait for the same send lock.
+            comm.send(requestJson)
             awaitRequestCancellable(callId, pending)
-        } catch (t: CancellationException) {
-            // Drop the pending entry so a late response can't trip the "No pending receiver"
-            // guard. The cleanup must run in NonCancellable scope because we're already on the
-            // cancel path and Mutex.withLock would otherwise rethrow the CancellationException
-            // immediately without dropping the entry.
+        } catch (t: Throwable) {
+            // Drop the pending entry, whether the send or the wait failed, so that it does not
+            // outlive the call and a late response can't trip the "No pending receiver" guard.
+            // The cleanup must run in NonCancellable scope because we may be on the cancel path
+            // and Mutex.withLock would otherwise rethrow the CancellationException immediately
+            // without dropping the entry.
             withContext(NonCancellable) {
-                multiChannel.cancelPending(wireId.toString(), t)
+                multiChannel.cancelPending(wireId.toString())
             }
             throw t
         }

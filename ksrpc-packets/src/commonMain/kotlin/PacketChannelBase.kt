@@ -419,14 +419,17 @@ abstract class PacketChannelBase<T>(
             "Sending call ${channelId.id}/$endpoint -  $messageId"
         )
         val wireCtx = coroutineContext[WireContextMap]?.values
-        scope.sendPacket(true, channelId.id, messageId, endpoint, data, contextMap = wireCtx)
         val packet = try {
+            // If this throws, no cancel frame is sent: the request was normally never written,
+            // and a cancel frame would have to wait for the same send lock.
+            scope.sendPacket(true, channelId.id, messageId, endpoint, data, contextMap = wireCtx)
             awaitRequestCancellable(wireCallId, response)
-        } catch (t: CancellationException) {
-            // Cleanup the pending entry while the parent is being cancelled — must use
-            // NonCancellable so Mutex.withLock doesn't immediately rethrow.
+        } catch (t: Throwable) {
+            // Cleanup the pending entry, whether the send or the wait failed. The parent may
+            // be cancelled, so this must use NonCancellable or Mutex.withLock would
+            // immediately rethrow.
             withContext(NonCancellable) {
-                multiChannel.cancelPending(messageId, t)
+                multiChannel.cancelPending(messageId)
             }
             throw t
         }
