@@ -71,6 +71,7 @@ class CallHangsOnWriteFailureJvmTest {
     private class CancellingCloseOutputStream : OutputStream() {
         @Volatile
         private var failing = false
+
         @Volatile
         var closeAttempted = false
 

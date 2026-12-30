@@ -125,9 +125,8 @@ class JsonRpcWriterCloseCancellationTest {
                 id: JsonPrimitive?
             ): JsonElement? = null
 
-            override suspend fun close() {
+            override suspend fun close(): Unit =
                 throw CancellationException("cancelled serialized channel close")
-            }
         }
         val serialized = JsonRpcSerializedChannel(
             context = coroutineContext,

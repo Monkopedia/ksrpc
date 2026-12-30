@@ -49,4 +49,28 @@ class PacketChannelBaseMinimalTest {
 
         assertTrue(didClose)
     }
+
+    @Test
+    fun closeRunsEveryObserverWhenOneCancels() = runBlockingUnit {
+        val env = ksrpcEnvironment { }
+        val channel = MinimalPacketChannelBase(this, env)
+        var cancellingObserverRan = false
+        var laterObserverRan = false
+        channel.onClose {
+            cancellingObserverRan = true
+            throw CancellationException("observer cancelled")
+        }
+        channel.onClose {
+            laterObserverRan = true
+        }
+
+        val result = runCatching { channel.close() }
+
+        assertTrue(cancellingObserverRan)
+        assertTrue(laterObserverRan, "later close observers must run after a cancellation")
+        assertTrue(
+            result.exceptionOrNull() is CancellationException,
+            "close() must still propagate the observer cancellation"
+        )
+    }
 }
