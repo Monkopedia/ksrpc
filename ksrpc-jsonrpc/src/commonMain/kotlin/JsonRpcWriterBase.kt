@@ -447,8 +447,6 @@ class JsonRpcWriterBase(
         try {
             try {
                 comm.close(IllegalStateException("JsonRpcWriter is shutting down"))
-            } catch (t: CancellationException) {
-                throw t
             } catch (t: IllegalStateException) {
                 // Sometimes expected
             }

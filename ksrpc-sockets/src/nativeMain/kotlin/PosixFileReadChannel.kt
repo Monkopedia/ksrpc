@@ -224,11 +224,14 @@ fun posixFileWriteChannel(fd: Int, onWriteFailure: () -> Unit = {}): ByteWriteCh
             // so a call already parked awaiting a response wakes too (#201). Run before
             // thread.close() so the hook is dispatched while this coroutine's thread is still
             // live. Guarded so a clean shutdown (channel closed for read) is a no-op.
-            if (writeFailed) {
-                swallow { onWriteFailure() }
+            try {
+                if (writeFailed) {
+                    swallow { onWriteFailure() }
+                }
+            } finally {
+                close(fd)
+                thread.close()
             }
-            close(fd)
-            thread.close()
         }
     }.channel
 }
