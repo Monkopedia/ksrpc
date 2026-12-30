@@ -21,6 +21,7 @@ import com.monkopedia.ksrpc.channels.RpcCallId
 import com.monkopedia.ksrpc.channels.SerializedService
 import com.monkopedia.ksrpc.sockets.asConnection
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
@@ -93,6 +94,47 @@ class CallHangsOnWriteFailureJvmTest {
             closeAttempted = true
             throw CancellationException("cancelled output cleanup")
         }
+    }
+
+    /** InputStream whose close() throws CancellationException during cleanup. */
+    private class CancellingCloseInputStream : InputStream() {
+        @Volatile
+        var closeAttempted = false
+
+        override fun read(): Int = -1
+
+        override fun close() {
+            closeAttempted = true
+            throw CancellationException("cancelled input cleanup")
+        }
+    }
+
+    /** OutputStream that records whether close() was reached. */
+    private class TrackingCloseOutputStream : OutputStream() {
+        @Volatile
+        var closeAttempted = false
+
+        override fun write(b: Int) = Unit
+
+        override fun close() {
+            closeAttempted = true
+        }
+    }
+
+    @Test
+    fun connectionCloseClosesOutputWhenInputCleanupCancels() = runBlockingUnit {
+        val env = ksrpcEnvironment { }
+        val input = CancellingCloseInputStream()
+        val output = TrackingCloseOutputStream()
+        val connection = (input to output).asConnection(env)
+
+        runCatching { connection.close() }
+
+        assertNotNull(input.closeAttempted.takeIf { it }, "input close cleanup was not attempted")
+        assertNotNull(
+            output.closeAttempted.takeIf { it },
+            "output close cleanup was skipped when input cleanup cancelled"
+        )
     }
 
     @Test

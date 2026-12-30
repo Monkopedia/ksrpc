@@ -64,9 +64,12 @@ suspend fun Pair<InputStream, OutputStream>.asConnection(
     val connection = (input.toByteReadChannel(Dispatchers.IO) to channel)
         .asConnection(connectionScope, env)
     connection.onClose {
-        swallow { connectionScope.cancel() }
-        swallow { input.close() }
-        swallow { output.close() }
+        try {
+            swallow { connectionScope.cancel() }
+            swallow { input.close() }
+        } finally {
+            swallow { output.close() }
+        }
     }
     connectionReady.complete(connection)
     return connection

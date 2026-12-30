@@ -21,12 +21,16 @@ import com.monkopedia.ksrpc.annotation.KsrpcInternal
 import com.monkopedia.ksrpc.channels.CallData
 import com.monkopedia.ksrpc.channels.RpcCallId
 import com.monkopedia.ksrpc.channels.SerializedService
+import com.monkopedia.ksrpc.jsonrpc.internal.JsonRpcChannel
 import com.monkopedia.ksrpc.jsonrpc.internal.JsonRpcRequest
+import com.monkopedia.ksrpc.jsonrpc.internal.JsonRpcSerializedChannel
 import com.monkopedia.ksrpc.jsonrpc.internal.JsonRpcTransformer
 import com.monkopedia.ksrpc.jsonrpc.internal.JsonRpcWriterBase
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -108,6 +112,35 @@ class JsonRpcWriterCloseCancellationTest {
         // must still be cancelled.
         withTimeout(2_000) { handlerCancelled.await() }
         writerScope.cancel()
+    }
+
+    @Test
+    fun cancelledSerializedChannelCloseStillRunsCallbacks() = runBlockingUnit {
+        val channel = object : JsonRpcChannel {
+            override val env = ksrpcEnvironment { }
+            override suspend fun execute(
+                method: String,
+                message: JsonElement?,
+                isNotify: Boolean,
+                id: JsonPrimitive?
+            ): JsonElement? = null
+
+            override suspend fun close() {
+                throw CancellationException("cancelled serialized channel close")
+            }
+        }
+        val serialized = JsonRpcSerializedChannel(
+            context = coroutineContext,
+            channel = channel,
+            env = ksrpcEnvironment { }
+        )
+        var callbackRan = false
+        serialized.onClose { callbackRan = true }
+
+        val result = runCatching { serialized.close() }
+
+        assertTrue(result.exceptionOrNull() is CancellationException)
+        assertTrue(callbackRan, "onClose callback must run when channel.close() cancels")
     }
 
     private class SingleRequestTransformer(private val request: JsonElement) :
