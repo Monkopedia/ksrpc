@@ -30,10 +30,9 @@ import java.net.ServerSocket
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.newSingleThreadContext
-import kotlinx.coroutines.withContext
 
 /**
  * Base class that makes it easy to host a default service on any combination of
@@ -68,14 +67,14 @@ actual abstract class ServiceApp actual constructor(appName: String) : BaseServi
                 val socket = ServerSocket(p)
                 while (true) {
                     val s = socket.accept()
-                    GlobalScope.launch {
-                        val context = newSingleThreadContext("$appName-socket-$p")
-                        withContext(context) {
-                            val connection = (s.getInputStream() to s.getOutputStream())
-                                .asConnection(env)
-                            connection.registerDefault(createChannel())
-                        }
-                        context.close()
+                    // The connection runs on the dispatcher it is created from for as long as
+                    // it is open, so that dispatcher must outlive it (#316). A single-thread
+                    // view of Dispatchers.IO keeps each connection's work serialised without
+                    // owning a thread that would need closing.
+                    GlobalScope.launch(Dispatchers.IO.limitedParallelism(1)) {
+                        val connection = (s.getInputStream() to s.getOutputStream())
+                            .asConnection(env)
+                        connection.registerDefault(createChannel())
                     }
                 }
             }

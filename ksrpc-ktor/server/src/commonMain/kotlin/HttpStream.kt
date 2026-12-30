@@ -161,17 +161,12 @@ private suspend fun RoutingContext.execCall(
                 "Responding to $channelId/$method with error ${response.errorCode}"
             )
             val mappedStatus = errorCodeToHttpStatus[response.errorCode]
-            if (mappedStatus == null) {
-                // Fallback: status 500 + original code in header so the client can recover
-                // the user-defined code for typed-payload routing.
-                call.response.headers.append(
-                    KSRPC_ERROR_CODE_HEADER,
-                    response.errorCode.toString()
-                )
-            }
+            // Always send the code: several codes may share a status, so the status alone
+            // cannot identify it (#320).
+            call.response.headers.append(KSRPC_ERROR_CODE_HEADER, response.errorCode.toString())
             call.response.headers.append(
                 KSRPC_ERROR_MESSAGE_HEADER,
-                response.errorMessage.replace('\n', ' ')
+                response.errorMessage.toHeaderValue()
             )
             call.respond(
                 HttpStatusCode.fromValue(mappedStatus ?: 500),
@@ -202,6 +197,13 @@ private suspend fun RoutingContext.execCall(
     }
 }
 
+/**
+ * Makes an arbitrary message valid as a header value. Ktor rejects control characters other
+ * than tab; Netty also rejects DEL and leading whitespace.
+ */
+private fun String.toHeaderValue(): String =
+    map { if ((it < ' ' && it != '\t') || it == '\u007F') ' ' else it }.joinToString("").trim()
+
 private suspend inline fun RoutingContext.runCatching(
     env: KsrpcEnvironment<String>,
     errorCodeToHttpStatus: Map<Int, Int>,
@@ -217,12 +219,10 @@ private suspend inline fun RoutingContext.runCatching(
             else -> KsrpcException.INTERNAL_ERROR_CODE
         }
         val mappedStatus = errorCodeToHttpStatus[code]
-        if (mappedStatus == null) {
-            call.response.headers.append(KSRPC_ERROR_CODE_HEADER, code.toString())
-        }
+        call.response.headers.append(KSRPC_ERROR_CODE_HEADER, code.toString())
         // Concise message only — full stack stays server-side via the logger above,
-        // not in HTTP headers or response body. Header-safe (no embedded newlines).
-        val concise = (t.message ?: t.toString()).replace('\n', ' ')
+        // not in HTTP headers or response body.
+        val concise = (t.message ?: t.toString()).toHeaderValue()
         call.response.headers.append(KSRPC_ERROR_MESSAGE_HEADER, concise)
         call.respond(HttpStatusCode.fromValue(mappedStatus ?: 500), concise)
     }

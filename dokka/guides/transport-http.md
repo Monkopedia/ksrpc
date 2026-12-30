@@ -68,7 +68,7 @@ HTTP maps ksrpc error codes to HTTP status codes. The default mapping:
 | `ENDPOINT_NOT_FOUND_CODE` (-32601) | 404 |
 | `INTERNAL_ERROR_CODE` (-32603) | 500 |
 
-Custom [`@KsError`](https://monkopedia.github.io/ksrpc/ksrpc-api/com.monkopedia.ksrpc.annotation/-ks-error/index.html) codes default to HTTP 500, with the original code carried in the `X-Ksrpc-Error-Code` header and the message in `X-Ksrpc-Error-Message`. You can provide a custom mapping on both ends:
+Custom [`@KsError`](https://monkopedia.github.io/ksrpc/ksrpc-api/com.monkopedia.ksrpc.annotation/-ks-error/index.html) codes default to HTTP 500. Every error response carries the original code in the `X-Ksrpc-Error-Code` header and the message in `X-Ksrpc-Error-Message`, so several codes can share one status. You can provide a custom mapping on both ends:
 
 ```kotlin
 val errorMap = mapOf(

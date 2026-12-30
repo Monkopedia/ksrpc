@@ -79,7 +79,19 @@ private class KsFlowServiceImpl<T>(private val source: Flow<T>) : KsFlowService<
                 job.cancel()
             }
 
-            override suspend fun close() = Unit
+            // The caller closes the token once its collection has ended. The
+            // collector is registered on the caller's side and nothing else
+            // closes it, so close it here. An onItem already on its way can then
+            // reach the caller after the collector is gone; it fails there and
+            // shows up as one "Cannot find service" report to its errorListener.
+            override suspend fun close() {
+                job.cancel()
+                try {
+                    collector.close()
+                } catch (_: Throwable) {
+                    // best effort — the connection may already be gone
+                }
+            }
         }
     }
 

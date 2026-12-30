@@ -18,10 +18,10 @@ package com.monkopedia.ksrpc.ktor
 import com.monkopedia.ksrpc.KsrpcException
 
 /**
- * Header carrying the original ksrpc error code when the wire status maps to the default
- * 500 fallback (i.e. the code is not present in the configured `errorCodeToHttpStatus`
- * map). The client uses this to recover the exact code for `@KsError`-bound payload routing
- * on the receive path. Match this constant on both ends — see also the duplicate definition
+ * Header carrying the original ksrpc error code on every error response. The client uses
+ * this to recover the exact code for `@KsError`-bound payload routing on the receive path,
+ * including when several codes map to the same HTTP status. A response without it (from a
+ * server that predates it) falls back to the inverse of `errorCodeToHttpStatus`. Match this constant on both ends — see also the duplicate definition
  * in `ksrpc-ktor-server`'s `HttpStream.kt`.
  */
 const val KSRPC_ERROR_CODE_HEADER: String = "X-Ksrpc-Error-Code"
@@ -39,8 +39,9 @@ const val KSRPC_ERROR_MESSAGE_HEADER: String = "X-Ksrpc-Error-Message"
  *   - [KsrpcException.ENDPOINT_NOT_FOUND_CODE] (`-32601`) -> 404
  *   - [KsrpcException.INTERNAL_ERROR_CODE] (`-32603`) -> 500
  *
- * Codes not present in the configured map default to status 500, with the original code
- * carried in [KSRPC_ERROR_CODE_HEADER]. The error response body always carries the
+ * Codes not present in the configured map default to status 500. Every error response
+ * carries the original code in [KSRPC_ERROR_CODE_HEADER], so several codes may share a
+ * status. The error response body always carries the
  * wire-format-encoded error payload (or empty when no payload is attached).
  *
  * Pass the same map on both ends so the round-trip preserves user-defined codes.

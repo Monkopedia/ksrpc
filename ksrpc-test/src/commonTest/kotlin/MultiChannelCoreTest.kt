@@ -176,6 +176,64 @@ class MultiChannelCoreTest {
     }
 
     @Test
+    fun testLateResponsesToCancelledReceivesAreDropped() = runBlockingUnit {
+        val channel = MultiChannel<String>()
+        val (id1, pending1) = channel.allocateReceive()
+        val (id2, pending2) = channel.allocateReceive()
+        val (id3, pending3) = channel.allocateReceive()
+
+        // The newest is cancelled first, so id1 is cancelled below an already cancelled id.
+        channel.cancelPending(id3.toString())
+        channel.cancelPending(id1.toString())
+        channel.send(id1.toString(), "late")
+        channel.send(id3.toString(), "late")
+
+        assertFailsWith<CancellationException> { pending1.await() }
+        assertFailsWith<CancellationException> { pending3.await() }
+        channel.send(id2.toString(), "value")
+        assertEquals("value", pending2.await())
+    }
+
+    @Test
+    fun testSecondResponseIsDroppedWhenFirstArrivedBeforeCancel() = runBlockingUnit {
+        val channel = MultiChannel<String>()
+        val (id, pending) = channel.allocateReceive()
+
+        channel.send(id.toString(), "value")
+        channel.cancelPending(id.toString())
+        channel.send(id.toString(), "again")
+
+        assertEquals("value", pending.await())
+    }
+
+    @Test
+    fun testSendForNeverIssuedIdThrowsAfterCancel() = runBlockingUnit {
+        val channel = MultiChannel<String>()
+        val (id, _) = channel.allocateReceive()
+        channel.cancelPending(id.toString())
+
+        listOf("0", "-1", (id + 1).toString(), "no-such-id").forEach { neverIssued ->
+            val thrown =
+                assertFailsWith<IllegalStateException>(neverIssued) {
+                    channel.send(neverIssued, "value")
+                }
+            assertTrue(thrown.message?.contains("No pending receiver") == true)
+        }
+    }
+
+    @Test
+    fun testDuplicateResponseAfterEarlierCancelThrows() = runBlockingUnit {
+        val channel = MultiChannel<String>()
+        val (cancelledId, _) = channel.allocateReceive()
+        val (id, pending) = channel.allocateReceive()
+        channel.cancelPending(cancelledId.toString())
+        channel.send(id.toString(), "value")
+        assertEquals("value", pending.await())
+
+        assertFailsWith<IllegalStateException> { channel.send(id.toString(), "again") }
+    }
+
+    @Test
     fun testSecondCloseDoesNotOverrideOriginalCloseCause() = runBlockingUnit {
         val channel = MultiChannel<String>()
         val firstCause = CancellationException("first-close")

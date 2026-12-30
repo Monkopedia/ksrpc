@@ -32,6 +32,8 @@ import com.monkopedia.ksrpc.jsonrpc.JsonRpcCancellationConvention
 import com.monkopedia.ksrpc.jsonrpc.JsonRpcContextConvention
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -83,6 +85,11 @@ class JsonRpcWriterBase(
 
     private var baseChannel = CompletableDeferred<JsonRpcChannel>()
     private val multiChannel = MultiChannel<JsonRpcResponse>()
+
+    // Incoming handler jobs, keyed by the remote-supplied request id. Handler coroutines add
+    // and remove their own entries, on several threads at once on a multi-threaded dispatcher,
+    // so every access holds [handlersLock] (#333). Jobs are cancelled outside the lock.
+    private val handlersLock = SynchronizedObject()
     private val handlers = mutableMapOf<JsonRpcCallId, Job>()
 
     init {
@@ -165,8 +172,9 @@ class JsonRpcWriterBase(
             val id = message.id
             val callId = id?.let { JsonRpcCallId(it) }
             if (callId != null) {
-                handlers[callId] = coroutineContext[Job]
+                val handlerJob = coroutineContext[Job]
                     ?: error("Handler launched without a Job in its context")
+                registerHandler(callId, handlerJob)
             }
             try {
                 // Pass the request id through so the downstream SerializedService call can
@@ -222,7 +230,7 @@ class JsonRpcWriterBase(
                 }
             } finally {
                 if (callId != null) {
-                    handlers.remove(callId)
+                    unregisterHandler(callId)
                 }
             }
         }
@@ -245,18 +253,24 @@ class JsonRpcWriterBase(
         )
         val wireCtx = coroutineContext[WireContextMap]
         val requestJson = injectContext(json.encodeToJsonElement(request), wireCtx, message)
-        comm.send(requestJson)
-        if (pending == null || wireId == null) return null
+        if (pending == null || wireId == null) {
+            comm.send(requestJson)
+            return null
+        }
         val callId = JsonRpcCallId(JsonPrimitive(wireId))
         val response = try {
+            // If this throws, no cancel notification is sent: the request was normally never
+            // written, and a notification would have to wait for the same send lock.
+            comm.send(requestJson)
             awaitRequestCancellable(callId, pending)
-        } catch (t: CancellationException) {
-            // Drop the pending entry so a late response can't trip the "No pending receiver"
-            // guard. The cleanup must run in NonCancellable scope because we're already on the
-            // cancel path and Mutex.withLock would otherwise rethrow the CancellationException
-            // immediately without dropping the entry.
+        } catch (t: Throwable) {
+            // Drop the pending entry, whether the send or the wait failed, so that it does not
+            // outlive the call and a late response can't trip the "No pending receiver" guard.
+            // The cleanup must run in NonCancellable scope because we may be on the cancel path
+            // and Mutex.withLock would otherwise rethrow the CancellationException immediately
+            // without dropping the entry.
             withContext(NonCancellable) {
-                multiChannel.cancelPending(wireId.toString(), t)
+                multiChannel.cancelPending(wireId.toString())
             }
             throw t
         }
@@ -449,8 +463,9 @@ class JsonRpcWriterBase(
             // Always cancel registered handlers, even if this close was itself cancelled
             // while waiting on a channel operation; otherwise active requests can keep
             // running after the writer is gone.
-            val toCancel = handlers.values.toList()
-            handlers.clear()
+            val toCancel = synchronized(handlersLock) {
+                handlers.values.toList().also { handlers.clear() }
+            }
             toCancel.forEach { it.cancel(CancellationException("JsonRpcWriter closed")) }
         }
     }
@@ -485,17 +500,18 @@ class JsonRpcWriterBase(
 
     override fun registerHandler(callId: RpcCallId, job: Job) {
         if (callId !is JsonRpcCallId) return
-        handlers[callId] = job
+        synchronized(handlersLock) { handlers[callId] = job }
     }
 
     override fun unregisterHandler(callId: RpcCallId) {
         if (callId !is JsonRpcCallId) return
-        handlers.remove(callId)
+        synchronized(handlersLock) { handlers.remove(callId) }
     }
 
     override fun cancelHandler(callId: RpcCallId, cause: CancellationException?) {
         if (callId !is JsonRpcCallId) return
-        handlers.remove(callId)?.cancel(cause ?: CancellationException("Remote cancellation"))
+        synchronized(handlersLock) { handlers.remove(callId) }
+            ?.cancel(cause ?: CancellationException("Remote cancellation"))
     }
 
     // endregion

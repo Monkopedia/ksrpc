@@ -21,7 +21,14 @@ import com.monkopedia.ksrpc.annotation.KsError
 import com.monkopedia.ksrpc.annotation.KsMethod
 import com.monkopedia.ksrpc.annotation.KsService
 import com.monkopedia.ksrpc.annotation.KsrpcInternal
+import com.monkopedia.ksrpc.channels.CallData
+import com.monkopedia.ksrpc.channels.ChannelId
+import com.monkopedia.ksrpc.channels.RpcCallId
+import com.monkopedia.ksrpc.channels.SerializedChannel
+import com.monkopedia.ksrpc.internal.HostSerializedChannelImpl
+import com.monkopedia.ksrpc.ktor.DEFAULT_KSRPC_ERROR_CODE_TO_HTTP_STATUS
 import com.monkopedia.ksrpc.ktor.KSRPC_ERROR_CODE_HEADER
+import com.monkopedia.ksrpc.ktor.KSRPC_ERROR_MESSAGE_HEADER
 import com.monkopedia.ksrpc.ktor.asHttpChannelClient
 import com.monkopedia.ksrpc.ktor.serveHttp
 import com.monkopedia.ksrpc.serialized
@@ -33,7 +40,6 @@ import io.ktor.http.HttpStatusCode
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
-import kotlin.test.assertNull
 import kotlin.test.fail
 import kotlinx.serialization.Serializable
 
@@ -50,6 +56,31 @@ interface HttpTypedErrorService : RpcService {
 
     @KsMethod("/missing-only")
     suspend fun missingOnly(input: String): String
+}
+
+@Serializable
+class HttpConflictError(val retry: Boolean, val reason: String) : RuntimeException() {
+    override val message: String get() = "conflict: $reason"
+}
+
+@Serializable
+class HttpQuotaError(val limit: Int) : RuntimeException() {
+    override val message: String get() = "quota: $limit"
+}
+
+@KsService
+interface HttpSharedStatusService : RpcService {
+    // 101's type has the same fields as 100's, so 100's payload decodes as 101's.
+    @KsMethod("/same-shape")
+    @KsError(code = 100, type = HttpInitError::class)
+    @KsError(code = 101, type = HttpConflictError::class)
+    suspend fun sameShape(input: String): String
+
+    // 101's type has different fields, so 100's payload does not decode as 101's.
+    @KsMethod("/other-shape")
+    @KsError(code = 100, type = HttpInitError::class)
+    @KsError(code = 101, type = HttpQuotaError::class)
+    suspend fun otherShape(input: String): String
 }
 
 class HttpTypedErrorRoutingTest {
@@ -100,7 +131,7 @@ class HttpTypedErrorRoutingTest {
 
     /**
      * Default code-to-status map: an endpoint-not-found (sentinel `-32601`) lands on HTTP
-     * 404 without any header — the client recovers the code from the status alone.
+     * 404, with the code also carried in `X-Ksrpc-Error-Code`.
      */
     @Test
     fun endpointNotFoundDefaultsTo404() = runBlockingUnit {
@@ -123,8 +154,10 @@ class HttpTypedErrorRoutingTest {
                         // Body intentionally empty.
                     }
                     assertEquals(HttpStatusCode.NotFound, raw.status)
-                    // No fallback header on default-mapped statuses.
-                    assertNull(raw.headers[KSRPC_ERROR_CODE_HEADER])
+                    assertEquals(
+                        KsrpcException.ENDPOINT_NOT_FOUND_CODE.toString(),
+                        raw.headers[KSRPC_ERROR_CODE_HEADER]
+                    )
                 } finally {
                     httpClient.close()
                 }
@@ -183,8 +216,7 @@ class HttpTypedErrorRoutingTest {
 
     /**
      * Custom error-code-to-status map: when user maps 100 -> 401, the response status is
-     * 401 (no header fallback needed), and the client's matching map decodes 401 back to
-     * code 100 for typed-payload routing — yielding the bound [HttpInitError] Throwable.
+     * 401, and the client recovers code 100 for typed-payload routing — yielding the bound [HttpInitError] Throwable.
      */
     @Test
     fun customErrorMappingIsRespectedRoundTrip() = runBlockingUnit {
@@ -220,6 +252,119 @@ class HttpTypedErrorRoutingTest {
                         assertIs<HttpInitError>(t)
                         assertEquals("session expired", t.reason)
                     }
+                } finally {
+                    httpClient.close()
+                }
+            },
+            isWebsocket = false
+        )
+    }
+
+    /**
+     * Two codes mapped to the same status (#320): the server throws the code-100 error and
+     * the client must see code 100, not whichever code the status maps back to.
+     */
+    @Test
+    fun codesSharingAStatusKeepTheirOwnCode() = runBlockingUnit {
+        val service = object : HttpSharedStatusService {
+            override suspend fun sameShape(input: String): String =
+                throw HttpInitError(retry = false, reason = "same")
+
+            override suspend fun otherShape(input: String): String =
+                throw HttpInitError(retry = false, reason = "other")
+        }
+        val env = ksrpcEnvironment { }
+        val sharedMap = DEFAULT_KSRPC_ERROR_CODE_TO_HTTP_STATUS + mapOf(100 to 400, 101 to 400)
+        httpTest(
+            serve = {
+                serveHttp("/", service.serialized(env), env, sharedMap)
+            },
+            test = { port ->
+                val httpClient = HttpClient()
+                try {
+                    val stub = httpClient.asHttpChannelClient(
+                        baseUrl = "http://localhost:$port/",
+                        env = env,
+                        errorCodeToHttpStatus = sharedMap
+                    ).defaultChannel().toStub<HttpSharedStatusService, String>()
+                    val sameShape = runCatching { stub.sameShape("seed") }.exceptionOrNull()
+                    assertIs<HttpInitError>(sameShape, "same-shape: got $sameShape")
+                    assertEquals("same", sameShape.reason)
+                    val otherShape = runCatching { stub.otherShape("seed") }.exceptionOrNull()
+                    assertIs<HttpInitError>(otherShape, "other-shape: got $otherShape")
+                    assertEquals("other", otherShape.reason)
+                } finally {
+                    httpClient.close()
+                }
+            },
+            isWebsocket = false
+        )
+    }
+
+    /**
+     * A message containing CRLF cannot be sent as-is in a header (#311); the typed error
+     * must still reach the client with its payload unchanged.
+     */
+    @Test
+    fun typedErrorWithCrlfInMessageRoundTrips() = runBlockingUnit {
+        val service = object : HttpTypedErrorService {
+            override suspend fun init(input: String): String =
+                throw HttpInitError(retry = true, reason = "line1\r\nline2")
+
+            override suspend fun missingOnly(input: String): String = "ok"
+        }
+        val env = ksrpcEnvironment { }
+        httpTest(
+            serve = {
+                serveHttp("/", service.serialized(env), env)
+            },
+            test = { port ->
+                val httpClient = HttpClient()
+                try {
+                    val stub = httpClient.asHttpChannelClient(
+                        baseUrl = "http://localhost:$port/",
+                        env = env
+                    ).defaultChannel().toStub<HttpTypedErrorService, String>()
+                    val error = runCatching { stub.init("seed") }.exceptionOrNull()
+                    assertIs<HttpInitError>(error, "got $error")
+                    assertEquals("line1\r\nline2", error.reason)
+                } finally {
+                    httpClient.close()
+                }
+            },
+            isWebsocket = false
+        )
+    }
+
+    /**
+     * An exception thrown by the hosted channel itself, rather than returned as a
+     * [CallData.Error], also reports its code and message (#311). Besides CR and LF, the
+     * message has NUL, DEL and leading whitespace, which are also rejected in a header value.
+     */
+    @Test
+    fun channelFailureWithUnsafeMessageKeepsCodeAndMessage() = runBlockingUnit {
+        val env = ksrpcEnvironment { }
+        val host = HostSerializedChannelImpl(env)
+        val channel = object : SerializedChannel<String> by host {
+            override suspend fun call(
+                channelId: ChannelId,
+                endpoint: String,
+                data: CallData<String>,
+                callId: RpcCallId?
+            ): CallData<String> =
+                throw KsrpcException(code = 100, message = "\n line1\r\nline2\u0000a\u007Fb")
+        }
+        httpTest(
+            serve = {
+                serveHttp("/", channel, env)
+            },
+            test = { port ->
+                val httpClient = HttpClient()
+                try {
+                    val raw: HttpResponse = httpClient.post("http://localhost:$port/call/init")
+                    assertEquals(HttpStatusCode.InternalServerError, raw.status)
+                    assertEquals("100", raw.headers[KSRPC_ERROR_CODE_HEADER])
+                    assertEquals("line1  line2 a b", raw.headers[KSRPC_ERROR_MESSAGE_HEADER])
                 } finally {
                     httpClient.close()
                 }
