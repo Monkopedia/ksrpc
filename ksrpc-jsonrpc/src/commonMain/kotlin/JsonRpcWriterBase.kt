@@ -30,6 +30,7 @@ import com.monkopedia.ksrpc.internal.MultiChannel
 import com.monkopedia.ksrpc.jsonrpc.JsonRpcCallId
 import com.monkopedia.ksrpc.jsonrpc.JsonRpcCancellationConvention
 import com.monkopedia.ksrpc.jsonrpc.JsonRpcContextConvention
+import com.monkopedia.ksrpc.packets.internal.FrameWriter
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -37,6 +38,7 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
@@ -85,10 +87,12 @@ class JsonRpcWriterBase(
 
     private var baseChannel = CompletableDeferred<JsonRpcChannel>()
     private val multiChannel = MultiChannel<JsonRpcResponse>()
+    private val writer = FrameWriter(scope)
 
-    // Incoming handler jobs, keyed by the remote-supplied request id. Handler coroutines add
-    // and remove their own entries, on several threads at once on a multi-threaded dispatcher,
-    // so every access holds [handlersLock] (#333). Jobs are cancelled outside the lock.
+    // Incoming handler jobs, keyed by the remote-supplied request id, added before the handler
+    // starts. Handler coroutines remove their own entries, on several threads at once on a
+    // multi-threaded dispatcher, so every access holds [handlersLock] (#333). Jobs are cancelled
+    // outside the lock.
     private val handlersLock = SynchronizedObject()
     private val handlers = mutableMapOf<JsonRpcCallId, Job>()
 
@@ -168,14 +172,9 @@ class JsonRpcWriterBase(
         wireCtx: WireContextMap?
     ) {
         val handlerContext = if (wireCtx != null) context + wireCtx else context
-        scope.launch(handlerContext) {
-            val id = message.id
-            val callId = id?.let { JsonRpcCallId(it) }
-            if (callId != null) {
-                val handlerJob = coroutineContext[Job]
-                    ?: error("Handler launched without a Job in its context")
-                registerHandler(callId, handlerJob)
-            }
+        val id = message.id
+        val callId = id?.let { JsonRpcCallId(it) }
+        val handlerJob = scope.launch(handlerContext, CoroutineStart.LAZY) {
             try {
                 // Pass the request id through so the downstream SerializedService call can
                 // hand it to RpcMethod.call, which installs the CurrentRpcCallElement at the
@@ -183,7 +182,7 @@ class JsonRpcWriterBase(
                 val response =
                     channel.execute(message.method, message.params, id == null, id)
                 if (id == null) return@launch
-                comm.send(
+                send(
                     json.encodeToJsonElement(
                         JsonRpcResponse(
                             result = response ?: JsonNull,
@@ -201,7 +200,7 @@ class JsonRpcWriterBase(
                 // [JsonRpcServiceWrapper.execute]). Pass code / message / data through
                 // unchanged — the typed `data` was already wire-encoded as a JsonElement.
                 if (id != null) {
-                    comm.send(
+                    send(
                         json.encodeToJsonElement(
                             JsonRpcResponse(
                                 error = JsonRpcError(t.errorCode, t.message, t.data),
@@ -213,7 +212,7 @@ class JsonRpcWriterBase(
             } catch (t: Throwable) {
                 env.errorListener.onError(t)
                 if (id != null) {
-                    comm.send(
+                    send(
                         json.encodeToJsonElement(
                             JsonRpcResponse(
                                 error = JsonRpcError(
@@ -234,7 +233,16 @@ class JsonRpcWriterBase(
                 }
             }
         }
+        // Registered before it starts, because a cancel message can directly follow the request.
+        if (callId != null) registerHandler(callId, handlerJob)
+        // [close] closes the writer before it cancels the registered handlers, so a handler that
+        // it missed is cancelled here (#336).
+        if (callId != null && writer.isClosed) cancelHandler(callId)
+        handlerJob.start()
     }
+
+    private suspend fun send(message: JsonElement, onSentAfterCancel: suspend () -> Unit = {}) =
+        writer.write(onSentAfterCancel) { comm.send(message) }
 
     override suspend fun execute(
         method: String,
@@ -254,14 +262,14 @@ class JsonRpcWriterBase(
         val wireCtx = coroutineContext[WireContextMap]
         val requestJson = injectContext(json.encodeToJsonElement(request), wireCtx, message)
         if (pending == null || wireId == null) {
-            comm.send(requestJson)
+            send(requestJson)
             return null
         }
         val callId = JsonRpcCallId(JsonPrimitive(wireId))
         val response = try {
-            // If this throws, no cancel notification is sent: the request was normally never
-            // written, and a notification would have to wait for the same send lock.
-            comm.send(requestJson)
+            // A call cancelled before its request starts being written sends nothing. Once it
+            // has started, the request is finished and then followed by a cancel notification.
+            send(requestJson, onSentAfterCancel = { sendCancel(callId) })
             awaitRequestCancellable(callId, pending)
         } catch (t: Throwable) {
             // Drop the pending entry, whether the send or the wait failed, so that it does not
@@ -444,6 +452,7 @@ class JsonRpcWriterBase(
     // endregion
 
     override suspend fun close() {
+        writer.close()
         try {
             comm.close(IllegalStateException("JsonRpcWriter is shutting down"))
         } catch (t: IllegalStateException) {
@@ -473,18 +482,25 @@ class JsonRpcWriterBase(
         if (callId !is JsonRpcCallId) return
         val convention = cancellationConvention as? JsonRpcCancellationConvention.Notification
             ?: return
-        try {
-            comm.send(
-                json.encodeToJsonElement(
-                    JsonRpcRequest(
-                        method = convention.method,
-                        params = buildJsonObject { put("id", callId.id) },
-                        id = null
-                    )
-                )
+        val notification = json.encodeToJsonElement(
+            JsonRpcRequest(
+                method = convention.method,
+                params = buildJsonObject { put("id", callId.id) },
+                id = null
             )
-        } catch (t: Throwable) {
-            env.logger.debug("JsonRpcWriter", "Ignoring failure sending cancel notification", t)
+        )
+        // Another call's message may be holding up the queue, and the cancelled caller must not
+        // wait for it.
+        writer.launchDetached {
+            try {
+                send(notification)
+            } catch (t: Throwable) {
+                env.logger.debug(
+                    "JsonRpcWriter",
+                    "Ignoring failure sending cancel notification",
+                    t
+                )
+            }
         }
     }
 

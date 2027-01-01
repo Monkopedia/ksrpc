@@ -42,6 +42,7 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
@@ -65,7 +66,7 @@ abstract class PacketChannelBase<T>(
     Connection<T>,
     ChannelHost<T>,
     CancellationSupport {
-    private val sendLock = Mutex()
+    private val writer = FrameWriter(scope)
     private val receiveLock = Mutex()
     private var isClosed = false
     private var callLock = Mutex()
@@ -96,14 +97,19 @@ abstract class PacketChannelBase<T>(
     private val receiveLoopStart = CompletableDeferred<Unit>()
 
     // Incoming handler jobs, keyed by the remote-supplied (channelId, messageId). Populated
-    // when the server receives a call and launches the handler; removed on completion (via
+    // when the server receives a call, before its handler starts; removed on completion (via
     // [unregisterHandler]) or on incoming cancel (via [cancelHandler]).
     //
-    // Inserts and completion-side removes run in the handler coroutines, which run on
-    // several threads at once on a multi-threaded dispatcher, so every access holds
-    // [handlersLock] (#319). Jobs are cancelled outside the lock.
+    // Completion-side removes run in the handler coroutines, which run on several threads at
+    // once on a multi-threaded dispatcher, so every access holds [handlersLock] (#319). Jobs
+    // are cancelled outside the lock.
     private val handlersLock = SynchronizedObject()
     private val handlers = mutableMapOf<PacketCallId, Job>()
+
+    // Handler jobs of incoming service closes, also guarded by [handlersLock]. A cancel frame
+    // does not stop these: the caller of a close is often cancelled already, so one directly
+    // follows the close, but the service must be closed anyway. Closing the connection does.
+    private val closeHandlers = mutableSetOf<Job>()
 
     init {
         scope.launch {
@@ -141,6 +147,10 @@ abstract class PacketChannelBase<T>(
                     cancelHandler(PacketCallId(p.id, p.messageId))
                     continue
                 }
+                if (p.input && !p.binary) {
+                    coroutineScope.launchHandler(p)
+                    continue
+                }
                 coroutineScope.launch {
                     if (p.binary) {
                         val channel = getBinaryChannel(p.id)
@@ -151,39 +161,6 @@ abstract class PacketChannelBase<T>(
                             binaryChannelLock.unlock()
                         }
                         removeBinaryChannelIfDone(channel)
-                    } else if (p.input) {
-                        val callId = PacketCallId(p.id, p.messageId)
-                        val handlerJob = this.coroutineContext[Job]
-                            ?: error("Handler launched without a Job in its context")
-                        registerHandler(callId, handlerJob)
-                        try {
-                            val callData = getCallData(p)
-                            // Strip the channel's Job so the handler coroutine's Job stays
-                            // the parent — an incoming cancel frame cancels the handler and
-                            // the cancellation must flow through into serviceChannel.call.
-                            // The CurrentRpcCallElement is installed centrally in
-                            // RpcMethod.call via the callId we pass through here.
-                            // Install WireContextMap from the packet so RpcMethod.call can
-                            // decode @KsContext bindings into real coroutine-context elements.
-                            val wireCtx = p.contextMap?.let { WireContextMap(it) }
-                            val handlerContext = if (wireCtx != null) {
-                                context.minusKey(Job) + wireCtx
-                            } else {
-                                context.minusKey(Job)
-                            }
-                            val response = withContext(handlerContext) {
-                                serviceChannel.call(
-                                    ChannelId(p.id),
-                                    p.endpoint,
-                                    callData,
-                                    callId
-                                )
-                            }
-
-                            sendPacket(false, p.id, p.messageId, p.endpoint, response)
-                        } finally {
-                            unregisterHandler(callId)
-                        }
                     } else {
                         multiChannel.send(p.messageId, p)
                     }
@@ -212,6 +189,47 @@ abstract class PacketChannelBase<T>(
         }
     }
 
+    private suspend fun CoroutineScope.launchHandler(p: Packet<T>) {
+        val callId = PacketCallId(p.id, p.messageId)
+        // Resolved before the handler starts: a handler cancelled before that would never claim
+        // its binary channel, and the data sent to it would be kept until the connection closes.
+        val callData = getCallData(p)
+        // Registered before it starts, because a cancel frame can directly follow the request.
+        val handlerJob = launch(start = CoroutineStart.LAZY) {
+            try {
+                // Strip the channel's Job so the handler coroutine's Job stays
+                // the parent — an incoming cancel frame cancels the handler and
+                // the cancellation must flow through into serviceChannel.call.
+                // The CurrentRpcCallElement is installed centrally in
+                // RpcMethod.call via the callId we pass through here.
+                // Install WireContextMap from the packet so RpcMethod.call can
+                // decode @KsContext bindings into real coroutine-context elements.
+                val wireCtx = p.contextMap?.let { WireContextMap(it) }
+                val handlerContext = if (wireCtx != null) {
+                    context.minusKey(Job) + wireCtx
+                } else {
+                    context.minusKey(Job)
+                }
+                val response = withContext(handlerContext) {
+                    serviceChannel.call(ChannelId(p.id), p.endpoint, callData, callId)
+                }
+
+                sendPacket(false, p.id, p.messageId, p.endpoint, response)
+            } finally {
+                unregisterHandler(callId)
+            }
+        }
+        if (p.isServiceClose) {
+            synchronized(handlersLock) { closeHandlers.add(handlerJob) }
+            handlerJob.invokeOnCompletion {
+                synchronized(handlersLock) { closeHandlers.remove(handlerJob) }
+            }
+        } else {
+            registerHandler(callId, handlerJob)
+        }
+        handlerJob.start()
+    }
+
     /**
      * Starts the receive loop for this packet channel.
      *
@@ -227,7 +245,8 @@ abstract class PacketChannelBase<T>(
         messageId: String,
         endpoint: String,
         response: CallData<T>,
-        contextMap: Map<String, String>? = null
+        contextMap: Map<String, String>? = null,
+        onSentAfterCancel: suspend () -> Unit = {}
     ) {
         if (response.isBinary) {
             val binaryChannel = randomUuid()
@@ -248,7 +267,8 @@ abstract class PacketChannelBase<T>(
                         binaryChannel
                     ).readSerialized(),
                     contextMap = contextMap
-                )
+                ),
+                onSentAfterCancel
             )
             launch {
                 val binaryData = response.readBinary()
@@ -342,7 +362,8 @@ abstract class PacketChannelBase<T>(
                     endpoint = endpoint,
                     data = response.readSerialized(),
                     contextMap = contextMap
-                )
+                ),
+                onSentAfterCancel
             )
         }
     }
@@ -412,7 +433,12 @@ abstract class PacketChannelBase<T>(
         data: CallData<T>,
         callId: RpcCallId?
     ): CallData<T> {
-        val (messageId, response) = multiChannel.allocateReceiveString()
+        val (messageId, response) = if (endpoint.isEmpty()) {
+            // A service close is sent even if its caller is already cancelled.
+            withContext(NonCancellable) { multiChannel.allocateReceiveString() }
+        } else {
+            multiChannel.allocateReceiveString()
+        }
         val wireCallId = PacketCallId(channelId.id, messageId)
         env.logger.debug(
             "SerializedChannel",
@@ -420,9 +446,18 @@ abstract class PacketChannelBase<T>(
         )
         val wireCtx = coroutineContext[WireContextMap]?.values
         val packet = try {
-            // If this throws, no cancel frame is sent: the request was normally never written,
-            // and a cancel frame would have to wait for the same send lock.
-            scope.sendPacket(true, channelId.id, messageId, endpoint, data, contextMap = wireCtx)
+            // A call cancelled before its request starts being written sends nothing, unless it
+            // closes a service. Once it has started, the request is finished and then followed
+            // by a cancel frame.
+            scope.sendPacket(
+                true,
+                channelId.id,
+                messageId,
+                endpoint,
+                data,
+                contextMap = wireCtx,
+                onSentAfterCancel = { sendCancel(wireCallId) }
+            )
             awaitRequestCancellable(wireCallId, response)
         } catch (t: Throwable) {
             // Cleanup the pending entry, whether the send or the wait failed. The parent may
@@ -457,9 +492,13 @@ abstract class PacketChannelBase<T>(
         callLock.lock()
         try {
             if (isClosed) return
+            writer.close()
             multiChannel.close()
             val handlerJobs = synchronized(handlersLock) {
-                handlers.values.toList().also { handlers.clear() }
+                (handlers.values + closeHandlers).also {
+                    handlers.clear()
+                    closeHandlers.clear()
+                }
             }
             handlerJobs.forEach {
                 it.cancel(CancellationException("PacketChannel closed"))
@@ -488,20 +527,18 @@ abstract class PacketChannelBase<T>(
         // schema requires a non-null `data` of type T. Receivers must not inspect the data
         // field on cancel frames (handled by the early-return in the receive loop).
         val emptyData = env.serialization.createCallData(Unit.serializer(), Unit).readSerialized()
-        try {
-            send(
-                Packet(
-                    input = true,
-                    cancel = true,
-                    id = callId.channelId,
-                    messageId = callId.messageId,
-                    endpoint = "",
-                    data = emptyData
-                )
+        // Another call's frame may be holding up the queue, and the cancelled caller must not
+        // wait for it.
+        sendDetached(
+            Packet(
+                input = true,
+                cancel = true,
+                id = callId.channelId,
+                messageId = callId.messageId,
+                endpoint = "",
+                data = emptyData
             )
-        } catch (t: Throwable) {
-            env.logger.debug("PacketChannel", "Ignoring failure sending cancel frame", t)
-        }
+        )
     }
 
     override fun registerHandler(callId: RpcCallId, job: Job) {
@@ -622,9 +659,35 @@ abstract class PacketChannelBase<T>(
             chunks.cancel()
         }
     }
-    suspend fun send(packet: Packet<T>) = sendLock.withLock {
-        sendLocked(packet)
+
+    suspend fun send(packet: Packet<T>) = send(packet, onSentAfterCancel = {})
+
+    private suspend fun send(packet: Packet<T>, onSentAfterCancel: suspend () -> Unit) {
+        var started = false
+        try {
+            writer.write(onSentAfterCancel) {
+                started = true
+                sendLocked(packet)
+            }
+        } catch (t: CancellationException) {
+            // The caller was cancelled before its turn. A service close is queued instead of
+            // dropped, or the service would stay registered until the connection closes.
+            if (!started && packet.isServiceClose) sendDetached(packet)
+            throw t
+        }
     }
+
+    /** Queues [packet] without waiting for it. It is dropped if the connection closes first. */
+    private fun sendDetached(packet: Packet<T>) = writer.launchDetached {
+        try {
+            writer.write { sendLocked(packet) }
+        } catch (t: Throwable) {
+            env.logger.debug("PacketChannel", "Ignoring failure sending detached packet", t)
+        }
+    }
+
+    private val Packet<T>.isServiceClose: Boolean
+        get() = input && !binary && !cancel && endpoint.isEmpty()
 
     suspend fun receive(): Packet<T> = receiveLock.withLock {
         receiveLocked()

@@ -80,7 +80,7 @@ class CancelDuringSendJvmTest {
     fun packetCallsCancelledWhileWaitingToSend() = cancelledWhileWaitingToSend(
         packetConnect,
         PACKET_CANCEL
-    ) { field(it, "sendLock") as Mutex }
+    ) { field(field(it, "writer"), "sendLock") as Mutex }
 
     @Test
     fun jsonRpcCallsCancelledWhileWaitingToSend() = cancelledWhileWaitingToSend(
