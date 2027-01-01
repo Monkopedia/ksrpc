@@ -71,7 +71,6 @@ subprojects {
         useDefaultMappings = false
         mapping("kts", "PHP")
         mapping("kt", "PHP")
-        ext["year"] = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
         ext["name"] = "Jason Monk"
         ext["email"] = "monkopedia@gmail.com"
     }
