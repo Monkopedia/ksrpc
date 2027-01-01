@@ -94,9 +94,12 @@ class JsonRpcSerializedChannel(
     }
 
     override suspend fun close() {
-        channel.close()
-        onCloseCallbacks.forEach {
-            it.invoke()
+        try {
+            channel.close()
+        } finally {
+            onCloseCallbacks.forEach {
+                it.invoke()
+            }
         }
     }
 

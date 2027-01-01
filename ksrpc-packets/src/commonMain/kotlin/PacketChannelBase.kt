@@ -508,7 +508,18 @@ abstract class PacketChannelBase<T>(
             }
             serviceChannel.close()
             isClosed = true
-            onCloseObservers.forEach { it.invoke() }
+            // Run every observer even if one cancels. A caller-supplied stream close can
+            // throw CancellationException; skipping the remaining observers would leave
+            // their cleanup and notifications undone forever because isClosed blocks retry.
+            var firstFailure: Throwable? = null
+            onCloseObservers.forEach { observer ->
+                try {
+                    observer.invoke()
+                } catch (t: Throwable) {
+                    if (firstFailure == null) firstFailure = t
+                }
+            }
+            firstFailure?.let { throw it }
         } finally {
             callLock.unlock()
         }

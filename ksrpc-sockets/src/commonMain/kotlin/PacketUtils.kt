@@ -24,11 +24,14 @@ import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.errors.IOException
 import io.ktor.utils.io.readUTF8Line
 import io.ktor.utils.io.writeStringUtf8
+import kotlinx.coroutines.CancellationException
 
 @KsrpcInternal
 inline fun swallow(function: () -> Unit) {
     try {
         function()
+    } catch (t: CancellationException) {
+        throw t
     } catch (t: Throwable) {
     }
 }

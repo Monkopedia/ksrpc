@@ -42,8 +42,13 @@ inline fun withoutIcanon(fd: Int = STDIN_FILENO, callback: () -> Unit) {
     memScoped {
         val old = alloc<termios>()
         initTermios(fd, old.ptr)
-        callback()
-        resetTermios(fd, old.ptr)
+        try {
+            callback()
+        } finally {
+            // Restore canonical mode even when callback() throws, e.g. when a cancellation
+            // propagates out of connection.close() during teardown.
+            resetTermios(fd, old.ptr)
+        }
     }
 }
 

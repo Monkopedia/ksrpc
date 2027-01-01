@@ -21,11 +21,13 @@ import com.monkopedia.ksrpc.channels.RpcCallId
 import com.monkopedia.ksrpc.channels.SerializedService
 import com.monkopedia.ksrpc.sockets.asConnection
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
 import kotlin.test.Test
 import kotlin.test.assertNotNull
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.serializer
 
@@ -63,6 +65,106 @@ class CallHangsOnWriteFailureJvmTest {
         override fun close() {
             failing = true
         }
+    }
+
+    /** Failing stream whose close() throws CancellationException during cleanup. */
+    private class CancellingCloseOutputStream : OutputStream() {
+        @Volatile
+        private var failing = false
+
+        @Volatile
+        var closeAttempted = false
+
+        fun fail() {
+            failing = true
+        }
+
+        override fun write(b: Int) {
+            if (failing) throw IOException("Stream closed")
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (failing) throw IOException("Stream closed")
+        }
+
+        override fun flush() {
+            if (failing) throw IOException("Stream closed")
+        }
+
+        override fun close() {
+            closeAttempted = true
+            throw CancellationException("cancelled output cleanup")
+        }
+    }
+
+    /** InputStream whose close() throws CancellationException during cleanup. */
+    private class CancellingCloseInputStream : InputStream() {
+        @Volatile
+        var closeAttempted = false
+
+        override fun read(): Int = -1
+
+        override fun close() {
+            closeAttempted = true
+            throw CancellationException("cancelled input cleanup")
+        }
+    }
+
+    /** OutputStream that records whether close() was reached. */
+    private class TrackingCloseOutputStream : OutputStream() {
+        @Volatile
+        var closeAttempted = false
+
+        override fun write(b: Int) = Unit
+
+        override fun close() {
+            closeAttempted = true
+        }
+    }
+
+    @Test
+    fun connectionCloseClosesOutputWhenInputCleanupCancels() = runBlockingUnit {
+        val env = ksrpcEnvironment { }
+        val input = CancellingCloseInputStream()
+        val output = TrackingCloseOutputStream()
+        val connection = (input to output).asConnection(env)
+
+        runCatching { connection.close() }
+
+        assertNotNull(input.closeAttempted.takeIf { it }, "input close cleanup was not attempted")
+        assertNotNull(
+            output.closeAttempted.takeIf { it },
+            "output close cleanup was skipped when input cleanup cancelled"
+        )
+    }
+
+    @Test
+    fun callWakesWhenWriteFailureCleanupCancels() = runBlockingUnit {
+        val env = ksrpcEnvironment { }
+        val pipeFeed = PipedOutputStream()
+        val input = PipedInputStream(pipeFeed, 64 * 1024)
+        val output = CancellingCloseOutputStream()
+
+        val connection = (input to output).asConnection(env)
+        connection.registerDefault(EchoSerializedService(env))
+
+        val request = env.serialization.createCallData(String.serializer(), "hello")
+        output.fail()
+
+        val outcome = withTimeoutOrNull(5_000) {
+            runCatching {
+                connection.defaultChannel().call("echo", request, callId = null)
+            }
+        }
+
+        assertNotNull(
+            outcome,
+            "call() did not terminate within 5s after write failure cleanup cancelled"
+        )
+        assertNotNull(output.closeAttempted.takeIf { it }, "output close cleanup was not attempted")
+
+        runCatching { pipeFeed.close() }
+        runCatching { connection.close() }
     }
 
     @Test

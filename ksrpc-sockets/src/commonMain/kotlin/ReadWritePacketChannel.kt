@@ -54,9 +54,17 @@ internal class ReadWritePacketChannel(
     override suspend fun receiveLocked(): Packet<String> = read.readPacket(packetSerializer)
 
     override suspend fun close() {
-        super.close()
-        write.close(Throwable())
-        read.cancel(Throwable())
+        try {
+            super.close()
+        } finally {
+            // If super.close() is cancelled, still close both sides so the independently
+            // launched writer cannot remain waiting forever on an open output.
+            try {
+                write.close(Throwable())
+            } finally {
+                read.cancel(Throwable())
+            }
+        }
     }
 }
 

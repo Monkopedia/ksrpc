@@ -64,9 +64,12 @@ suspend fun Pair<InputStream, OutputStream>.asConnection(
     val connection = (input.toByteReadChannel(Dispatchers.IO) to channel)
         .asConnection(connectionScope, env)
     connection.onClose {
-        swallow { connectionScope.cancel() }
-        swallow { input.close() }
-        swallow { output.close() }
+        try {
+            swallow { connectionScope.cancel() }
+            swallow { input.close() }
+        } finally {
+            swallow { output.close() }
+        }
     }
     connectionReady.complete(connection)
     return connection
@@ -104,8 +107,13 @@ private suspend fun ByteReadChannel.copyToAndFlush(
                     } catch (t: IOException) {
                         // Destination stream is gone (e.g. subprocess exited and closed
                         // its stdin). Signal the failure to the caller so it can tear the
-                        // connection down — see #200.
-                        swallow { out.close() }
+                        // connection down — see #200. Closing cleanup is best effort and
+                        // must not stop the caller's connection teardown, even when the
+                        // stream's close() throws CancellationException.
+                        try {
+                            out.close()
+                        } catch (_: Throwable) {
+                        }
                         return false
                     }
                 }
