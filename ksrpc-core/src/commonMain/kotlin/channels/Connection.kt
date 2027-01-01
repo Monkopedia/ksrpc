@@ -28,6 +28,10 @@ import kotlin.jvm.JvmName
  *
  * (Meaning @KsServices can be used for both input and output of any @KsMethod)
  *
+ * A connection also closes when its peer closes it or its scope is cancelled: registered
+ * services are closed and [onClose] observers run, as for a local [close]. Requests that the peer
+ * sent before it closed are finished first.
+ *
  * @sample com.monkopedia.ksrpc.samples.bidirectionalSetup
  */
 interface Connection<T> :

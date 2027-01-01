@@ -80,7 +80,7 @@ val connection = ProcessBuilder("my-service-binary")
 val service = connection.defaultChannel().toStub<MyService>()
 ```
 
-The connection's `onClose` handler automatically destroys the subprocess.
+Closing the connection destroys the subprocess. If the subprocess ends its output first, the connection closes and the subprocess is left to exit by itself.
 
 ## Transport semantics
 
@@ -88,6 +88,7 @@ The connection's `onClose` handler automatically destroys the subprocess.
 - Returns a full [`Connection`](https://monkopedia.github.io/ksrpc/ksrpc-core/com.monkopedia.ksrpc.channels/-connection/index.html)`<String>` supporting bidirectional communication
 - Supports sub-services in both directions
 - Binary data is buffered (not streamed like HTTP/WebSocket)
+- When the peer closes, this side closes too: requests already received are answered, then registered services are closed and `onClose` observers run
 - Content-Length header framing compatible with LSP and similar protocols
 
 ## See also

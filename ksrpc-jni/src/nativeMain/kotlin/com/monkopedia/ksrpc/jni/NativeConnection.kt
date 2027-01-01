@@ -33,6 +33,8 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.asStableRef
 import kotlinx.cinterop.toCPointer
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 
@@ -77,8 +79,10 @@ class NativeConnection(
         }
     }
 
+    // ATOMIC, because the JVM side waits for the continuation even if the scope is cancelled.
+    @OptIn(DelicateCoroutinesApi::class)
     internal fun closeFromJvm(continuation: JavaJniContinuation<Int>) {
-        scope.launch {
+        scope.launch(start = CoroutineStart.ATOMIC) {
             try {
                 super.close()
                 receiveChannel.close()

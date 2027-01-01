@@ -126,6 +126,18 @@ class HostSerializedChannelImpl<T>(
         }
     }
 
+    /** Closes every registered service whose id is not in [inUse]. Their failures are logged. */
+    suspend fun closeAllExcept(inUse: Set<String>) {
+        val unused = synchronized(serviceMapLock) { serviceMap.keys - inUse }
+        unused.forEach {
+            try {
+                close(ChannelId(it))
+            } catch (t: Throwable) {
+                env.logger.warn("SerializedChannel", "Exception closing service $it", t)
+            }
+        }
+    }
+
     override suspend fun close() {
         if (isClosed) return
         isClosed = true

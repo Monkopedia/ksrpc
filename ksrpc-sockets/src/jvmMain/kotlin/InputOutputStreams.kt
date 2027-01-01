@@ -24,6 +24,7 @@ import com.monkopedia.ksrpc.sockets.internal.swallow
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.jvm.javaio.toByteReadChannel
+import io.ktor.utils.io.onClose
 import io.ktor.utils.io.pool.ByteArrayPool
 import io.ktor.utils.io.readAvailable
 import java.io.IOException
@@ -49,7 +50,7 @@ suspend fun Pair<InputStream, OutputStream>.asConnection(
     // The connection isn't built until after this coroutine launches, so hand it to the
     // copy coroutine via a deferred — it needs it to force-close on write-side failure (#200).
     val connectionReady = CompletableDeferred<Connection<String>>()
-    connectionScope.launch(Dispatchers.IO) {
+    val copyJob = connectionScope.launch(Dispatchers.IO) {
         val cleanEof = channel.copyToAndFlush(output)
         if (!cleanEof) {
             // The write side died (e.g. subprocess closed its stdin) while the read side may
@@ -61,7 +62,9 @@ suspend fun Pair<InputStream, OutputStream>.asConnection(
             swallow { connectionReady.await().close() }
         }
     }
-    val connection = (input.toByteReadChannel(Dispatchers.IO) to channel)
+    // flushAndClose() then also waits for the copy to reach the stream.
+    val writeChannel = channel.onClose { copyJob.join() }
+    val connection = (input.toByteReadChannel(Dispatchers.IO) to writeChannel)
         .asConnection(connectionScope, env)
     connection.onClose {
         swallow { connectionScope.cancel() }

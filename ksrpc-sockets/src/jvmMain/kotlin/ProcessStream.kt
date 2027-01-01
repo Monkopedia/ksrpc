@@ -21,6 +21,8 @@ import com.monkopedia.ksrpc.KsrpcEnvironment
 import com.monkopedia.ksrpc.annotation.KsrpcInternal
 import com.monkopedia.ksrpc.channels.Connection
 import com.monkopedia.ksrpc.sockets.internal.swallow
+import java.io.FilterInputStream
+import java.io.InputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -40,21 +42,44 @@ actual suspend inline fun withStdInOut(
 
 /**
  * Create a [Connection] that starts the process and uses the
- * [Process.getInputStream] and [Process.getOutputStream] as the streams for communication
+ * [Process.getInputStream] and [Process.getOutputStream] as the streams for communication.
+ *
+ * Closing the connection destroys the process. If the process ends its output first, the
+ * connection closes but the process is left to exit by itself.
  */
 suspend fun ProcessBuilder.asConnection(env: KsrpcEnvironment<String>): Connection<String> {
     val process = redirectInput(ProcessBuilder.Redirect.PIPE)
         .redirectOutput(ProcessBuilder.Redirect.PIPE)
         .start()
-    val input = process.inputStream
+    val input = EndTrackingInputStream(process.inputStream)
     val output = process.outputStream
-    return (input to output).asConnection(env).also {
-        it.onClose {
-            withContext(Dispatchers.IO) {
-                swallow { input.close() }
-                swallow { output.close() }
+    val connection = (input to output).asConnection(env)
+    connection.onClose {
+        withContext(Dispatchers.IO) {
+            swallow { input.close() }
+            swallow { output.close() }
+        }
+        if (!input.hasEnded) process.destroyForcibly()
+    }
+    return object : Connection<String> by connection {
+        override suspend fun close() {
+            try {
+                connection.close()
+            } finally {
+                // The observer above does not do this if the process ended the connection.
+                process.destroyForcibly()
             }
-            process.destroyForcibly()
         }
     }
+}
+
+private class EndTrackingInputStream(input: InputStream) : FilterInputStream(input) {
+    @Volatile
+    var hasEnded = false
+        private set
+
+    override fun read(): Int = super.read().also { if (it < 0) hasEnded = true }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int =
+        super.read(b, off, len).also { if (it < 0) hasEnded = true }
 }

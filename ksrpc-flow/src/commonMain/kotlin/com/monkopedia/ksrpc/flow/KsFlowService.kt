@@ -68,12 +68,10 @@ interface KsFlowService<T> :
      * [KsFlowCollector], calls [startCollection], and suspends until
      * `onComplete` or `onError`. On coroutine cancellation, cancels the
      * underlying collection via [KsCollectionToken.cancelCollection]. If the
-     * collector is closed first, for instance because this side closed the
-     * connection, throws an [RpcException]. A close by the peer, or a peer
-     * that goes away, does not close the collector and does not end the
-     * collection (#277). However the collection ends, then closes the
-     * [KsCollectionToken]; a token from [asKsFlow] closes the collector in
-     * turn. After cancellation, the cancel and close calls are sent without
+     * collector is closed first, for instance because either side closed the
+     * connection, throws an [RpcException]. However the collection ends, then
+     * closes the [KsCollectionToken]; a token from [asKsFlow] closes the
+     * collector in turn. After cancellation, the cancel and close calls are sent without
      * waiting for their replies, so cancelling does not wait on the peer.
      */
     override suspend fun collect(collector: FlowCollector<T>) {
@@ -91,10 +89,9 @@ interface KsFlowService<T> :
                 completion.complete(Unit)
             }
 
-            // Closed when its registration goes away, which includes this side
-            // closing the connection. Neither terminal signal can arrive after
-            // that, so end the collection here. A no-op once it has ended. A
-            // peer-initiated close does not reach here yet (#277).
+            // Closed when its registration goes away, which includes the
+            // connection closing. Neither terminal signal can arrive after
+            // that, so end the collection here. A no-op once it has ended.
             override suspend fun close() {
                 completion.completeExceptionally(
                     RpcException("Flow collector closed before the flow completed")
