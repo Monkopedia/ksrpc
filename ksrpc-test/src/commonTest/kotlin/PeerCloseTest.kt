@@ -31,6 +31,7 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.toByteArray
 import io.ktor.utils.io.writeStringUtf8
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
@@ -40,12 +41,15 @@ import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -489,32 +493,197 @@ class PeerCloseTest {
     }
 
     @Test
-    fun closeWithHangingServiceCanTimeOut() = withPipes {
+    fun hangingServiceCanTimeOut() = hangingServiceEnds(peerClosesFirst = false) {
+        assertEquals(null, withTimeoutOrNull(100) { server.close() })
+    }
+
+    @Test
+    fun hangingServiceCanTimeOutAfterPeerClosed() = hangingServiceEnds(peerClosesFirst = true) {
+        assertEquals(null, withTimeoutOrNull(100) { server.close() })
+    }
+
+    @Test
+    fun cancelledCallerEndsHangingService() = hangingServiceEnds(peerClosesFirst = false) {
+        closeCancelled()
+    }
+
+    @Test
+    fun cancelledCallerEndsHangingServiceAfterPeerClosed() =
+        hangingServiceEnds(peerClosesFirst = true) { closeCancelled() }
+
+    @Test
+    fun hangingServiceCanTimeOutAfterScopeCancel() = withPipes {
+        val interrupted = hang { onChildClose = it }
+        root.child("x")
+        scope.cancel()
+        withTimeout(TIMEOUT) { childClosing.await() }
+        assertEquals(null, withTimeoutOrNull(100) { server.close() })
+        withTimeout(TIMEOUT) { interrupted.await() }
+        withTimeout(TIMEOUT) { server.close() }
+        assertEquals(1, serverCloses.value)
+    }
+
+    private fun hangingServiceEnds(peerClosesFirst: Boolean, close: suspend Fixture.() -> Unit) =
+        withPipes {
+            val interrupted = hang { onChildClose = it }
+            root.child("x")
+            if (peerClosesFirst) {
+                client.close()
+                withTimeout(TIMEOUT) { childClosing.await() }
+            }
+            withTimeout(TIMEOUT) { close() }
+            withTimeout(TIMEOUT) { interrupted.await() }
+            // Nothing is left that would hold up another close.
+            withTimeout(TIMEOUT) { server.close() }
+            assertEquals(1, serverCloses.value)
+        }
+
+    private suspend fun Fixture.closeCancelled() = coroutineScope {
+        launch {
+            currentCoroutineContext().cancel()
+            server.close()
+        }.join()
+    }
+
+    /** Passes a block that hangs until it is cancelled, and returns what then completes. */
+    private fun hang(use: (suspend () -> Unit) -> Unit): CompletableDeferred<Unit> {
         val interrupted = CompletableDeferred<Unit>()
-        onChildClose = {
+        use {
             try {
                 awaitCancellation()
             } finally {
                 interrupted.complete(Unit)
             }
         }
+        return interrupted
+    }
+
+    @Test
+    fun onlyFirstWaitingCallerEndsService() = onlyFirstWaitingCallerEndsService(false)
+
+    @Test
+    fun onlyFirstWaitingCallerEndsServiceAfterPeerClosed() = onlyFirstWaitingCallerEndsService(true)
+
+    /** A caller that gives up must not cut short a close that another one is waiting for. */
+    private fun onlyFirstWaitingCallerEndsService(peerClosesFirst: Boolean) = withPipes {
+        val interrupted = hang { onChildClose = it }
         root.child("x")
-        val close = scope.async { withTimeoutOrNull(100) { server.close() } }
-        assertEquals(null, withTimeout(TIMEOUT) { close.await() })
+        if (peerClosesFirst) {
+            client.close()
+            withTimeout(TIMEOUT) { childClosing.await() }
+        }
+        // Undispatched, so that they wait in this order.
+        val closes = List(3) {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) { server.close() }
+        }
+        closes[1].cancelAndJoin()
+        delay(50)
+        assertTrue(!interrupted.isCompleted, "ended by a later caller")
+        closes[0].cancelAndJoin()
         withTimeout(TIMEOUT) { interrupted.await() }
+        withTimeout(TIMEOUT) { closes[2].join() }
+        assertTrue(!closes[2].isCancelled)
+        assertEquals(1, serverCloses.value)
+    }
+
+    /** The scope no longer matters once a caller that is not part of it waits. */
+    @Test
+    fun cancelledScopeLeavesServiceToWaitingCaller() = withPipes {
+        val gate = CompletableDeferred<Unit>()
+        onChildClose = { gate.await() }
+        root.child("x")
+        client.close()
+        withTimeout(TIMEOUT) { childClosing.await() }
+        coroutineScope {
+            val close = launch(start = CoroutineStart.UNDISPATCHED) { server.close() }
+            withTimeout(TIMEOUT) { scope.coroutineContext[Job]!!.cancelAndJoin() }
+            delay(50)
+            assertEquals(0, serverCloses.value)
+            gate.complete(Unit)
+            withTimeout(TIMEOUT) { close.join() }
+        }
+        assertEquals(1, childrenClosed.value)
+        assertEquals(1, serverCloses.value)
+    }
+
+    @Test
+    fun hangingObserverCanTimeOut() = hangingObserverCanTimeOut(peerClosesFirst = false)
+
+    @Test
+    fun hangingObserverCanTimeOutAfterPeerClosed() =
+        hangingObserverCanTimeOut(peerClosesFirst = true)
+
+    private fun hangingObserverCanTimeOut(peerClosesFirst: Boolean) = withPipes {
+        var observer: suspend () -> Unit = {}
+        val interrupted = hang { observer = it }
+        server.onClose { observer() }
+        if (peerClosesFirst) {
+            client.close()
+            withTimeout(TIMEOUT) { serverClosed.await() }
+        }
+        assertEquals(null, withTimeoutOrNull(100) { server.close() })
+        withTimeout(TIMEOUT) { interrupted.await() }
+        withTimeout(TIMEOUT) { server.close() }
+    }
+
+    /** Such as one that says goodbye to the peer, which fails if the peer has gone. */
+    @Test
+    fun throwingServiceDoesNotKeepOthersOpen() = withPipes {
+        onChildClose = { if (childrenThrown.incrementAndGet() == 1) error("first") else error("x") }
+        repeat(3) { root.child("x") }
+        val failure = assertFailsWith<IllegalStateException> { server.close() }
+        assertEquals("first", failure.message)
+        assertEquals(3, childrenThrown.value)
+        assertEquals(1, serverCloses.value)
+    }
+
+    @Test
+    fun throwingServiceDoesNotKeepOthersOpenAfterPeerClosed() = withPipes {
+        onChildClose = { if (childrenThrown.incrementAndGet() == 1) error("first") }
+        repeat(3) { root.child("x") }
+        client.close()
         withTimeout(TIMEOUT) { serverClosed.await() }
+        assertEquals(2, childrenClosed.value)
+        withTimeout(TIMEOUT) { server.close() }
+        assertHealthyScope()
+    }
+
+    /** A reconnect loop that an observer starts with its own context. */
+    @Test
+    fun closeInContextOfFinishedObserverWaits() = withPipes {
+        val context = CompletableDeferred<CoroutineContext>()
+        server.onClose { context.complete(currentCoroutineContext().minusKey(Job)) }
+        client.close()
+        withTimeout(TIMEOUT) { server.close() }
+        fixture {
+            onChildClose = { delay(50) }
+            root.child("x")
+            client.close()
+            withTimeout(TIMEOUT) { childClosing.await() }
+            withTimeout(TIMEOUT) {
+                scope.launch(context.await()) { server.close() }.join()
+            }
+            assertEquals(1, childrenClosed.value)
+            assertEquals(1, serverCloses.value)
+        }
+    }
+
+    /** As in a finally block, where throwing again would skip the rest of it. */
+    @Test
+    fun cancelledCallerReturnsFromFinishedClose() = withPipes {
+        withTimeout(TIMEOUT) { server.close() }
+        var returned = false
+        scope.launch {
+            currentCoroutineContext().cancel()
+            server.close()
+            returned = true
+        }.join()
+        assertTrue(returned)
     }
 
     @Test
     fun scopeCanBeCancelledWhileServiceCloseHangs() = withPipes {
-        val interrupted = CompletableDeferred<Unit>()
-        onChildClose = {
-            try {
-                awaitCancellation()
-            } finally {
-                interrupted.complete(Unit)
-            }
-        }
+        val interrupted = hang { onChildClose = it }
         root.child("x")
         client.close()
         withTimeout(TIMEOUT) { childClosing.await() }
@@ -673,6 +842,7 @@ class PeerCloseTest {
         val clientCloses = atomic(0)
         val serverCloses = atomic(0)
         val childrenClosed = atomic(0)
+        val childrenThrown = atomic(0)
         val clientClosed = CompletableDeferred<Unit>()
         val serverClosed = CompletableDeferred<Unit>()
         val rawClosed = CompletableDeferred<Unit>()

@@ -80,6 +80,13 @@ abstract class PacketChannelBase<T>(
     // Completes when the connection has closed: services are closed and observers have run.
     private val closed = Job()
 
+    // Calls of [close] that are waiting, in order. The first one can cut the close short, as if
+    // it ran in that caller. Guarded by [observersLock].
+    private val waitingCloses = mutableListOf<Any>()
+    private val serviceCloses = Job()
+    private val observerCalls = Job()
+    private val handlerCancellation by lazy { CancellationException("PacketChannel closed") }
+
     // Held while services are closed ahead of the others, which [close] has to wait for.
     private val earlyCloseLock = Mutex()
 
@@ -197,7 +204,7 @@ abstract class PacketChannelBase<T>(
      * be cancelled, and which an observer may be waiting for.
      */
     private fun launchClose(): Job =
-        CoroutineScope(scope.coroutineContext.minusKey(Job) + context.minusKey(Job))
+        CoroutineScope((scope.coroutineContext + context).minusKey(Job) + DuringClose(closed))
             .launch(start = CoroutineStart.UNDISPATCHED) {
                 // Until this, a subclass may not be constructed far enough to be closed.
                 withTimeoutOrNull(RECEIVE_LOOP_START_GRACE_MS) { receiveLoopStart.await() }
@@ -322,7 +329,7 @@ abstract class PacketChannelBase<T>(
         // its binary channel, and the data sent to it would be kept until the connection closes.
         val callData = getCallData(p)
         // Registered before it starts, because a cancel frame can directly follow the request.
-        val handlerJob = launch(HandlerOf(this@PacketChannelBase), CoroutineStart.LAZY) {
+        val handlerJob = launch(start = CoroutineStart.LAZY) {
             try {
                 // Strip the channel's Job so the handler coroutine's Job stays
                 // the parent — an incoming cancel frame cancels the handler and
@@ -643,47 +650,63 @@ abstract class PacketChannelBase<T>(
      * are done. If this connection is already closing, waits for that instead, unless this is
      * called by something that is itself part of closing a connection.
      *
-     * Cancelling the caller also cancels the service that is being closed. The observers still
-     * run, but the caller does not wait for them.
+     * Cancelling the caller also cancels what it is waiting for, unless another call has been
+     * waiting for longer. If that is a service, the observers still run. If it is an observer,
+     * the remaining ones are skipped.
      */
     override suspend fun close() {
         val caller = coroutineContext
-        if (!isClosed.compareAndSet(expect = false, update = true)) {
-            if (!caller.isDuringClose && !closed.isCompleted) closed.join()
-            return
-        }
-        val serviceCloses = Job()
+        val isFirst = isClosed.compareAndSet(expect = false, update = true)
+        if (!isFirst && caller.isDuringClose) return
         var failure: Throwable? = null
-        // Separate from the caller, which can be a handler that this cancels.
-        CoroutineScope(caller.minusKey(Job) + DuringClose)
-            .launch(start = CoroutineStart.UNDISPATCHED) {
-                try {
-                    runClose(serviceCloses)
-                } catch (t: Throwable) {
-                    failure = t
-                } finally {
-                    closed.complete()
+        if (isFirst) {
+            // Separate from the caller, which can be a handler that this cancels.
+            CoroutineScope(caller.minusKey(Job) + DuringClose(closed))
+                .launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        runClose()
+                    } catch (t: Throwable) {
+                        failure = t
+                    } finally {
+                        closed.complete()
+                    }
                 }
-            }
-        try {
-            // Joining throws in a cancelled caller even if there is nothing to wait for.
-            if (!closed.isCompleted) closed.join()
-        } catch (t: CancellationException) {
-            if (caller[HandlerOf]?.connection !== this) serviceCloses.cancel(t)
-            throw t
         }
+        awaitClosed(isLaunched = caller[DuringClose]?.closed === closed)
         failure?.let { throw it }
     }
 
-    private suspend fun runClose(serviceCloses: Job) {
+    /** [isLaunched] is set for [launchClose], which gives way to any other caller. */
+    private suspend fun awaitClosed(isLaunched: Boolean) {
+        // Joining throws in a cancelled caller even if there is nothing to wait for.
+        if (closed.isCompleted) return
+        val call = Any()
+        if (!isLaunched) synchronized(observersLock) { waitingCloses.add(call) }
+        try {
+            closed.join()
+        } catch (t: CancellationException) {
+            val (isNext, isObserver) = synchronized(observersLock) {
+                ((waitingCloses.firstOrNull() ?: call) === call) to hasNotifiedObservers
+            }
+            // A handler of this connection is cancelled by the close itself.
+            val isOwnCancellation = generateSequence<Throwable>(t) { it.cause }
+                .any { it === handlerCancellation }
+            if (isNext && !isOwnCancellation) {
+                if (isObserver && !isLaunched) observerCalls.cancel(t) else serviceCloses.cancel(t)
+            }
+            throw t
+        } finally {
+            synchronized(observersLock) { waitingCloses.remove(call) }
+        }
+    }
+
+    private suspend fun runClose() {
         writer.close()
         multiChannel.close()
         val handlerJobs = synchronized(handlersLock) {
             (handlers.values + runningHandlers.keys).also { handlers.clear() }
         }
-        handlerJobs.forEach {
-            it.cancel(CancellationException("PacketChannel closed"))
-        }
+        handlerJobs.forEach { it.cancel(handlerCancellation) }
         closeBinaryChannels(null)
         try {
             withContext(serviceCloses) { earlyCloseLock.withLock { serviceChannel.close() } }
@@ -692,7 +715,7 @@ abstract class PacketChannelBase<T>(
                 hasNotifiedObservers = true
                 onCloseObservers.toList()
             }
-            observers.forEach { it.invoke() }
+            withContext(observerCalls) { observers.forEach { it.invoke() } }
         }
     }
 

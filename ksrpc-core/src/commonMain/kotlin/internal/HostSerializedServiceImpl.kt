@@ -153,10 +153,18 @@ class HostSerializedChannelImpl<T>(
         val services = synchronized(serviceMapLock) {
             serviceMap.values.toList().also { serviceMap.clear() }
         }
+        var failure: Throwable? = null
         services.forEach {
-            it.trackingService?.onSerializationClosed(it)
-            it.close()
+            try {
+                it.trackingService?.onSerializationClosed(it)
+                it.close()
+            } catch (t: Throwable) {
+                // The others are closed first. Often they all fail, if the peer has gone.
+                env.logger.debug("SerializedChannel", "Exception closing service", t)
+                failure = failure ?: t
+            }
         }
+        failure?.let { throw it }
         val observers = onCloseObservers.toList()
         onCloseObservers.clear()
         observers.forEach { it.invoke() }

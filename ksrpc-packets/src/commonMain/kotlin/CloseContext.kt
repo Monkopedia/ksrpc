@@ -13,28 +13,22 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-@file:OptIn(KsrpcInternal::class)
-
 package com.monkopedia.ksrpc.packets.internal
 
-import com.monkopedia.ksrpc.annotation.KsrpcInternal
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.Job
 
 /**
  * Present in code that the closing of a connection waits for: hosted services being closed and
  * `onClose` observers. Such code must not wait for a running close in turn. That holds for every
  * connection, not only the one being closed, because two connections can be closing each other.
+ *
+ * A coroutine can keep this context for longer, so it only counts until [closed] completes.
  */
-internal object DuringClose : AbstractCoroutineContextElement(DuringCloseKey)
-
-private object DuringCloseKey : CoroutineContext.Key<DuringClose>
+internal class DuringClose(val closed: Job) : AbstractCoroutineContextElement(DuringClose) {
+    companion object Key : CoroutineContext.Key<DuringClose>
+}
 
 internal val CoroutineContext.isDuringClose: Boolean
-    get() = this[DuringCloseKey] != null
-
-/** Present in the handlers of requests that [connection] received. */
-internal class HandlerOf(val connection: PacketChannelBase<*>) :
-    AbstractCoroutineContextElement(HandlerOf) {
-    companion object Key : CoroutineContext.Key<HandlerOf>
-}
+    get() = this[DuringClose]?.closed?.isCompleted == false
