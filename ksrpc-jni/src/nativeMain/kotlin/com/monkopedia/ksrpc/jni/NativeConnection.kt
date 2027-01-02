@@ -31,7 +31,9 @@ import kotlinx.cinterop.CPointed
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.asStableRef
+import kotlinx.cinterop.invoke
 import kotlinx.cinterop.toCPointer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
@@ -54,8 +56,12 @@ class NativeConnection(
             packet
         )
         suspendCoroutine<Int> {
+            // [objectRef] is weak. Without the JVM side there is nobody to answer, so this ends
+            // the sender like the end of the connection does.
+            val jvmSide = threadJni.NewLocalRef!!.invoke(threadEnv, objectRef)
+                ?: throw CancellationException("The JVM side of the connection is gone")
             JNI.JniConnection.sendFromNative(
-                objectRef,
+                jvmSide,
                 serialized.readSerialized().toJvm(threadEnv),
                 NativeJniContinuationConverter<Int>(threadEnv).convertFrom(
                     it.withConverter(typeConverter.int)

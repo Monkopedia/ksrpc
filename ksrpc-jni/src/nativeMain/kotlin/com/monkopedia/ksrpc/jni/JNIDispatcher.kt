@@ -29,6 +29,7 @@ import kotlin.experimental.ExperimentalNativeApi
 import kotlin.native.concurrent.ThreadLocal
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.invoke
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.GlobalScope
@@ -44,6 +45,9 @@ import platform.posix.usleep
 @ThreadLocal
 private var dispatchThread = false
 
+// Only what the JVM makes room for up front. A runnable can create more references than this.
+private const val LOCAL_FRAME_CAPACITY = 64
+
 object JNIDispatcher : CoroutineDispatcher() {
     private val channel = Channel<Runnable>()
     private val threadCount = MutableStateFlow(0)
@@ -57,14 +61,31 @@ object JNIDispatcher : CoroutineDispatcher() {
         try {
             dispatchThread = true
             while (id < threadCount.value) {
+                UnusedGlobalRefs.deleteAll()
                 channel.tryReceive().onSuccess {
-                    it.run()
+                    withLocalFrame { it.run() }
                 }.onFailure {
                     usleep(10000u)
                 }
             }
         } catch (cancel: BreakExecutionException) {
             // Expected
+        }
+    }
+
+    /**
+     * Runs [block], then deletes the local references that it created. Otherwise they would stay
+     * until the thread returns to the JVM, which a dispatcher thread does not do. A reference that
+     * is needed by a later runnable must be global.
+     */
+    private inline fun withLocalFrame(block: () -> Unit) {
+        val hasFrame = jni.PushLocalFrame!!.invoke(env, LOCAL_FRAME_CAPACITY) == 0
+        // The JVM is out of memory. Without running the block, its coroutine would never resume.
+        if (!hasFrame) jni.ExceptionClear!!.invoke(env)
+        try {
+            block()
+        } finally {
+            if (hasFrame) jni.PopLocalFrame!!.invoke(env, null)
         }
     }
 

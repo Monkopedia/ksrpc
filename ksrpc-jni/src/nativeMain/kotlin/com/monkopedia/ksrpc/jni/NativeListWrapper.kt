@@ -13,25 +13,47 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-@file:OptIn(ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalNativeApi::class)
 
 package com.monkopedia.ksrpc.jni
 
 import com.monkopedia.jni.JNIEnvVar
 import com.monkopedia.jni.jobject
+import kotlin.experimental.ExperimentalNativeApi
+import kotlin.native.ref.createCleaner
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.invoke
+import kotlinx.coroutines.channels.Channel
 
-internal open class NativeListWrapper(val list: jobject) : BasicList<jobject?> {
+/**
+ * Wraps a java list for as long as this object is reachable.
+ *
+ * The list is read after the JNI call that supplied it has returned, and on other threads. A local
+ * reference is valid in neither case, so this holds a global one.
+ */
+internal open class NativeListWrapper(list: jobject) : BasicList<jobject?> {
+    private val globalRef =
+        jni.NewGlobalRef!!.invoke(env, list) ?: error("Could not create global ref to list")
+    private val cleaner = createCleaner(globalRef) { UnusedGlobalRefs.add(it) }
+
+    /** Calls [block] with a reference that is only valid until it returns. */
+    fun <R> withList(block: (jobject) -> R): R = try {
+        block(globalRef)
+    } finally {
+        // Keeps this object, and so the reference, alive during the block.
+        cleaner.hashCode()
+    }
+
     override val asSerialized: JniSerialized
         get() = JniSerialized(this)
 
     override val size: Int
-        get() = JNI.List.size(list)
+        get() = withList { JNI.List.size(it) }
 
-    override fun get(index: Int): jobject? = JNI.List.get(list, index)
+    override fun get(index: Int): jobject? = withList { JNI.List.get(it, index) }
 
-    override fun toString(): String = JNI.Obj.toString(list) ?: "null"
+    override fun toString(): String = withList { JNI.Obj.toString(it) } ?: "null"
 }
 
 internal class NativeMutableListWrapper(
@@ -40,14 +62,31 @@ internal class NativeMutableListWrapper(
     MutableBasicList<jobject?> {
 
     override fun set(index: Int, value: jobject?) {
-        JNI.ArrayList.set(list, index, value)
+        withList { JNI.ArrayList.set(it, index, value) }
     }
 
     override fun add(value: jobject?) {
-        JNI.ArrayList.add(list, value)
+        withList { JNI.ArrayList.add(it, value) }
+    }
+}
+
+/**
+ * Global references that are ready to be deleted. Cleaners run on a thread that is not attached to
+ * the JVM, so the dispatcher threads do it for them.
+ */
+internal object UnusedGlobalRefs {
+    private val refs = Channel<jobject>(Channel.UNLIMITED)
+
+    fun add(ref: jobject) {
+        refs.trySend(ref)
     }
 
-    override fun toString(): String = JNI.Obj.toString(list) ?: "null"
+    fun deleteAll() {
+        while (true) {
+            val ref = refs.tryReceive().getOrNull() ?: return
+            jni.DeleteGlobalRef!!.invoke(env, ref)
+        }
+    }
 }
 
 actual fun <T> newList(): MutableBasicList<T> {
@@ -66,33 +105,26 @@ fun JniSerialized.Companion.fromJvm(
 fun JniSerialized.toJvm(jniEnv: CPointer<JNIEnvVar>): jobject {
     JNI.init(jniEnv)
     val currentList = list
-    val jvmList =
-        when (currentList) {
-            is NativeListWrapper -> currentList.list
+    val source = (currentList as? SlicedBasicList<*>)?.source
+    return when {
+        currentList is NativeListWrapper -> currentList.withList(::toSerialized)
 
-            is SlicedBasicList<*> -> {
-                val source = currentList.source
-                if (source is NativeListWrapper) {
-                    JNI.List.subList(
-                        source.list,
-                        currentList.offset,
-                        currentList.offset + currentList.size
-                    ) ?: copyToNativeList(currentList)
-                } else {
-                    copyToNativeList(currentList)
-                }
-            }
-
-            else -> copyToNativeList(currentList)
+        source is NativeListWrapper -> source.withList {
+            val end = currentList.offset + currentList.size
+            toSerialized(JNI.List.subList(it, currentList.offset, end)!!)
         }
-    return JNI.JavaListWrapperKt.toSerialized(jvmList)!!
+
+        else -> copyToNativeList(currentList).withList(::toSerialized)
+    }
 }
 
-private fun copyToNativeList(list: BasicList<*>): jobject =
+private fun toSerialized(list: jobject): jobject = JNI.JavaListWrapperKt.toSerialized(list)!!
+
+private fun copyToNativeList(list: BasicList<*>): NativeListWrapper =
     NativeMutableListWrapper().also { wrapper ->
         @Suppress("UNCHECKED_CAST")
         val typedList = list as BasicList<jobject?>
         for (i in 0 until typedList.size) {
             wrapper.add(typedList[i])
         }
-    }.list
+    }
