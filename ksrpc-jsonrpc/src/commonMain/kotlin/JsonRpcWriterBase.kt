@@ -143,14 +143,22 @@ class JsonRpcWriterBase(
                             multiChannel.send(response.id.toString(), response)
                         }
                     }
+                    // The peer will not answer any more calls. It may still be reading, so
+                    // the output stays open for responses and notifications.
+                    multiChannel.close(CancellationException("The peer closed the connection"))
                 } catch (t: Throwable) {
                     env.errorListener.onError(t)
-                    try {
-                        close()
-                    } catch (t: Throwable) {
-                    }
+                    closeQuietly()
                 }
             }
+        }
+    }
+
+    private suspend fun closeQuietly() = withContext(NonCancellable) {
+        try {
+            close()
+        } catch (t: Throwable) {
+            env.logger.debug("JsonRpcWriter", "Ignoring failure closing ended connection", t)
         }
     }
 
@@ -182,14 +190,7 @@ class JsonRpcWriterBase(
                 val response =
                     channel.execute(message.method, message.params, id == null, id)
                 if (id == null) return@launch
-                send(
-                    json.encodeToJsonElement(
-                        JsonRpcResponse(
-                            result = response ?: JsonNull,
-                            id = id
-                        )
-                    )
-                )
+                sendResponse(JsonRpcResponse(result = response ?: JsonNull, id = id))
             } catch (t: CancellationException) {
                 // Handler was cancelled (usually from a remote cancel notification). No
                 // response is sent — jsonrpc cancellation conventions universally treat the
@@ -200,30 +201,26 @@ class JsonRpcWriterBase(
                 // [JsonRpcServiceWrapper.execute]). Pass code / message / data through
                 // unchanged — the typed `data` was already wire-encoded as a JsonElement.
                 if (id != null) {
-                    send(
-                        json.encodeToJsonElement(
-                            JsonRpcResponse(
-                                error = JsonRpcError(t.errorCode, t.message, t.data),
-                                id = id
-                            )
+                    sendResponse(
+                        JsonRpcResponse(
+                            error = JsonRpcError(t.errorCode, t.message, t.data),
+                            id = id
                         )
                     )
                 }
             } catch (t: Throwable) {
                 env.errorListener.onError(t)
                 if (id != null) {
-                    send(
-                        json.encodeToJsonElement(
-                            JsonRpcResponse(
-                                error = JsonRpcError(
-                                    JsonRpcError.INTERNAL_ERROR,
-                                    // Concise message only — full stack is logged via
-                                    // env.errorListener above, not propagated to the peer.
-                                    t.message ?: t.toString(),
-                                    null
-                                ),
-                                id = id
-                            )
+                    sendResponse(
+                        JsonRpcResponse(
+                            error = JsonRpcError(
+                                JsonRpcError.INTERNAL_ERROR,
+                                // Concise message only — full stack is logged via
+                                // env.errorListener above, not propagated to the peer.
+                                t.message ?: t.toString(),
+                                null
+                            ),
+                            id = id
                         )
                     )
                 }
@@ -243,6 +240,22 @@ class JsonRpcWriterBase(
 
     private suspend fun send(message: JsonElement, onSentAfterCancel: suspend () -> Unit = {}) =
         writer.write(onSentAfterCancel) { comm.send(message) }
+
+    /**
+     * Sends the [response] of a handler, which nothing waits for. If it can't be written, such
+     * as when the peer closes at that moment, the connection is closed. Thrown here it would be
+     * an uncaught exception instead.
+     */
+    private suspend fun sendResponse(response: JsonRpcResponse) {
+        try {
+            send(json.encodeToJsonElement(response))
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            env.errorListener.onError(t)
+            closeQuietly()
+        }
+    }
 
     override suspend fun execute(
         method: String,

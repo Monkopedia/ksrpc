@@ -130,10 +130,13 @@ private class ServiceWorkerPacketChannel(scope: CoroutineScope, env: KsrpcEnviro
     override suspend fun receiveLocked(): Packet<String> = incoming.receive()
 
     override suspend fun close() {
-        super.close()
-        incoming.close()
-        if (portDeferred.isCompleted) {
-            portDeferred.await().close()
+        try {
+            super.close()
+        } finally {
+            incoming.close()
+            if (portDeferred.isCompleted) {
+                portDeferred.await().close()
+            }
         }
     }
 }

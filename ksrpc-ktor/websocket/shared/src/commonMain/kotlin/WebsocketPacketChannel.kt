@@ -79,8 +79,12 @@ class WebsocketPacketChannel(
     }
 
     override suspend fun close() {
-        super.close()
-        socketSession.close()
+        // Also if closing the services fails or is cancelled, or the peer would not notice.
+        try {
+            super.close()
+        } finally {
+            socketSession.close()
+        }
     }
 
     private companion object {

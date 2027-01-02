@@ -26,6 +26,7 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.close
 import io.ktor.utils.io.errors.IOException
+import io.ktor.utils.io.join
 import io.ktor.utils.io.read
 import io.ktor.utils.io.reader
 import io.ktor.utils.io.writeFully
@@ -38,6 +39,7 @@ import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
@@ -165,7 +167,7 @@ fun posixFileReadChannel(fd: Int): ByteReadChannel {
 @OptIn(ExperimentalCoroutinesApi::class, DelicateCoroutinesApi::class)
 fun posixFileWriteChannel(fd: Int, onWriteFailure: () -> Unit = {}): ByteWriteChannel {
     val thread = newSingleThreadContext("write-channel-$fd")
-    return GlobalScope.reader(thread, autoFlush = true) {
+    val writer = GlobalScope.reader(thread, autoFlush = true) {
         var writeFailed = false
         try {
             while (!channel.isClosedForRead) {
@@ -215,14 +217,19 @@ fun posixFileWriteChannel(fd: Int, onWriteFailure: () -> Unit = {}): ByteWriteCh
             channel.cancel(cause)
         } finally {
             // Cancelling the write channel above only wakes new sends; force-close the connection
-            // so a call already parked awaiting a response wakes too (#201). Run before
-            // thread.close() so the hook is dispatched while this coroutine's thread is still
-            // live. Guarded so a clean shutdown (channel closed for read) is a no-op.
+            // so a call already parked awaiting a response wakes too (#201). Guarded so a clean
+            // shutdown (channel closed for read) is a no-op.
             if (writeFailed) {
                 swallow { onWriteFailure() }
             }
             close(fd)
-            thread.close()
         }
-    }.channel
+    }
+    // Closing the thread waits for it to end, so it must not happen on the thread itself: this
+    // coroutine would never complete, and flushAndClose() on the channel waits for it (#306).
+    GlobalScope.launch(Dispatchers.Default) {
+        writer.join()
+        thread.close()
+    }
+    return writer.channel
 }

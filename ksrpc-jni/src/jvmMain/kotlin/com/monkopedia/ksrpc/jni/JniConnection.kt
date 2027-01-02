@@ -80,10 +80,16 @@ class JniConnection(scope: CoroutineScope, env: KsrpcEnvironment<JniSerialized>)
     }
 
     override suspend fun close() {
-        super.close()
-        receiveChannel.close()
-        suspendCoroutine<Int> {
-            close(nativeConnection, it.withConverter(newTypeConverter<Any?>().int))
+        try {
+            super.close()
+        } finally {
+            receiveChannel.close()
+            // Before [attachNative] there is nothing to close, and nothing would resume this.
+            if (nativeConnection != 0L) {
+                suspendCoroutine<Int> {
+                    close(nativeConnection, it.withConverter(newTypeConverter<Any?>().int))
+                }
+            }
         }
     }
 

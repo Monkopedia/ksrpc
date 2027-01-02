@@ -126,6 +126,26 @@ class HostSerializedChannelImpl<T>(
         }
     }
 
+    /**
+     * Closes every registered [PeerDrivenService] whose id is not in [inUse]. Their failures are
+     * logged.
+     */
+    suspend fun closePeerDrivenExcept(inUse: Set<String>) {
+        val unused = synchronized(serviceMapLock) {
+            serviceMap.filter { (id, service) ->
+                id !in inUse &&
+                    (service as? HostSerializedServiceImpl<*, T>)?.service is PeerDrivenService
+            }.keys
+        }
+        unused.forEach {
+            try {
+                close(ChannelId(it))
+            } catch (t: Throwable) {
+                env.logger.warn("SerializedChannel", "Exception closing service $it", t)
+            }
+        }
+    }
+
     override suspend fun close() {
         if (isClosed) return
         isClosed = true
@@ -133,10 +153,18 @@ class HostSerializedChannelImpl<T>(
         val services = synchronized(serviceMapLock) {
             serviceMap.values.toList().also { serviceMap.clear() }
         }
+        var failure: Throwable? = null
         services.forEach {
-            it.trackingService?.onSerializationClosed(it)
-            it.close()
+            try {
+                it.trackingService?.onSerializationClosed(it)
+                it.close()
+            } catch (t: Throwable) {
+                // The others are closed first. Often they all fail, if the peer has gone.
+                env.logger.debug("SerializedChannel", "Exception closing service", t)
+                failure = failure ?: t
+            }
         }
+        failure?.let { throw it }
         val observers = onCloseObservers.toList()
         onCloseObservers.clear()
         observers.forEach { it.invoke() }

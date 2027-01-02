@@ -37,17 +37,23 @@ import com.monkopedia.ksrpc.internal.SubserviceChannel
 import com.monkopedia.ksrpc.internal.randomUuid
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
+import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedReceiveChannelException
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -68,8 +74,28 @@ abstract class PacketChannelBase<T>(
     CancellationSupport {
     private val writer = FrameWriter(scope)
     private val receiveLock = Mutex()
-    private var isClosed = false
-    private var callLock = Mutex()
+
+    // Set as soon as the connection starts to close, whichever side ended it.
+    private val isClosed = atomic(false)
+
+    // Completes when the connection has closed: services are closed and observers have run.
+    private val closed = Job()
+
+    // Calls of [close] that are waiting, in order. The first one can cut the close short, as if
+    // it ran in that caller. Guarded by [observersLock].
+    private val waitingCloses = mutableListOf<Any>()
+    private val serviceCloses = Job()
+    private val observerCalls = Job()
+    private val handlerCancellation by lazy { CancellationException("PacketChannel closed") }
+
+    // Held while services are closed ahead of the others, which [close] has to wait for.
+    private val earlyCloseLock = Mutex()
+
+    // Set when the transport refuses a frame, after which the connection is of no more use.
+    private val hasWriteFailed = atomic(false)
+
+    // Set once a response has been sent, which the output may still be buffering.
+    private val hasAnswered = atomic(false)
 
     /**
      * Size at which **outgoing** frames are chunked. Every use is on the send path.
@@ -88,10 +114,18 @@ abstract class PacketChannelBase<T>(
     private val serviceChannel by lazy {
         HostSerializedChannelImpl(env, this.context)
     }
+
+    // The connection can end on any thread at any time, so both of these hold [observersLock].
+    private val observersLock = SynchronizedObject()
     private val onCloseObservers = mutableSetOf<suspend () -> Unit>()
+    private var hasNotifiedObservers = false
 
     private val binaryChannelLock = Mutex()
     private val binaryChannels = mutableMapOf<String, BinaryChannel<T>>()
+
+    // Set once no more binary data can arrive, so that a channel asked for later is closed too.
+    private var hasBinaryEnded = false
+    private var binaryEndCause: Throwable? = null
 
     private val multiChannel = MultiChannel<Packet<T>>()
     private val receiveLoopStart = CompletableDeferred<Unit>()
@@ -106,34 +140,111 @@ abstract class PacketChannelBase<T>(
     private val handlersLock = SynchronizedObject()
     private val handlers = mutableMapOf<PacketCallId, Job>()
 
-    // Handler jobs of incoming service closes, also guarded by [handlersLock]. A cancel frame
-    // does not stop these: the caller of a close is often cancelled already, so one directly
-    // follows the close, but the service must be closed anyway. Closing the connection does.
-    private val closeHandlers = mutableSetOf<Job>()
+    // Every handler job until it completes, with the id of the service that it runs in, also
+    // guarded by [handlersLock]. Unlike [handlers] this includes incoming service closes. A
+    // cancel frame does not stop those: the caller of a close is often cancelled already, so one
+    // directly follows the close, but the service must be closed anyway. Closing the connection
+    // does.
+    private val runningHandlers = mutableMapOf<Job, String>()
 
     init {
-        scope.launch {
-            withContext(context) {
-                val hasStarted = withTimeoutOrNull(RECEIVE_LOOP_START_GRACE_MS) {
-                    receiveLoopStart.await()
-                } != null
-                if (!hasStarted) {
-                    env.logger.warn(
-                        "PacketChannel",
-                        "startReceiveLoop() was not called within " +
-                            "${RECEIVE_LOOP_START_GRACE_MS}ms. " +
-                            "Falling back to legacy startup behavior; " +
-                            "explicit startup will be required in a future release."
-                    )
+        startReceiving()
+    }
+
+    // ATOMIC, so that a connection whose scope is cancelled before this runs is closed too.
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun startReceiving() {
+        val job = scope.launch(start = CoroutineStart.ATOMIC) {
+            try {
+                withContext(context) {
+                    val hasStarted = withTimeoutOrNull(RECEIVE_LOOP_START_GRACE_MS) {
+                        receiveLoopStart.await()
+                    } != null
+                    if (!hasStarted) {
+                        env.logger.warn(
+                            "PacketChannel",
+                            "startReceiveLoop() was not called within " +
+                                "${RECEIVE_LOOP_START_GRACE_MS}ms. " +
+                                "Falling back to legacy startup behavior; " +
+                                "explicit startup will be required in a future release."
+                        )
+                    }
+                    executeReceive(this)
+                    if (!isClosed.value) finishRequests()
                 }
-                executeReceive(this)
-            }
-        }.also {
-            onCloseObservers.add {
-                it.cancel()
+            } finally {
+                if (!isClosed.value) closeAfterReceiveLoop()
             }
         }
+        // The first observer, so that the scope can complete before the others have run. They may
+        // be waiting for that.
+        synchronized(observersLock) { onCloseObservers.add { job.cancel() } }
     }
+
+    /**
+     * Closes after the peer or the scope has ended the connection. The scope does not complete
+     * before the services are closed, unless it is cancelled.
+     */
+    private suspend fun closeAfterReceiveLoop() {
+        val isCancelled = !coroutineContext.job.isActive
+        val close = launchClose()
+        // A cancelled scope completes without waiting, and the services are closed after that.
+        if (isCancelled) return
+        try {
+            close.join()
+        } catch (t: CancellationException) {
+            // Cancelled while closing. That is either the observer above, or it stops a service
+            // that is taking too long.
+            if (!synchronized(observersLock) { hasNotifiedObservers }) close.cancel()
+            throw t
+        }
+    }
+
+    /**
+     * Closes this connection without the caller waiting. This is not part of [scope], which may
+     * be cancelled, and which an observer may be waiting for.
+     */
+    private fun launchClose(): Job =
+        CoroutineScope((scope.coroutineContext + context).minusKey(Job) + DuringClose(closed))
+            .launch(start = CoroutineStart.UNDISPATCHED) {
+                // Until this, a subclass may not be constructed far enough to be closed.
+                withTimeoutOrNull(RECEIVE_LOOP_START_GRACE_MS) { receiveLoopStart.await() }
+                try {
+                    close()
+                } catch (t: Throwable) {
+                    env.logger.warn("PacketChannel", "Exception while closing ended connection", t)
+                }
+            }
+
+    /**
+     * Waits for the handlers of requests that were received before the connection ended, then
+     * for their responses to be written. The peer may have ended only its own writing and still
+     * be reading. [close] does not wait for this.
+     */
+    private suspend fun finishRequests() {
+        while (true) {
+            val running = synchronized(handlersLock) { runningHandlers.toMap() }
+            if (running.isEmpty()) break
+            // A handler that collects a flow of the peer waits for more calls until this.
+            earlyCloseLock.withLock {
+                serviceChannel.closePeerDrivenExcept(running.values.toSet())
+            }
+            select { running.keys.forEach { job -> job.onJoin { } } }
+        }
+        // Nothing to flush. A peer that never read a request would hold this up forever.
+        if (!hasAnswered.value) return
+        try {
+            writer.write { finishOutput() }
+        } catch (t: Throwable) {
+            env.logger.debug("PacketChannel", "Ignoring failure finishing output", t)
+        }
+    }
+
+    /**
+     * Called when the peer has ended the connection and its requests have been answered, before
+     * [close]. A transport that buffers its output waits here until it is written.
+     */
+    protected open suspend fun finishOutput() = Unit
 
     private suspend fun executeReceive(coroutineScope: CoroutineScope) {
         val serviceChannel = serviceChannel
@@ -177,16 +288,40 @@ abstract class PacketChannelBase<T>(
             // (#169 / PR #172). #187's PR #188 only quieted the ksrpc-internal log; the
             // CancellationException was still propagating to consumers (konstructor's
             // ScriptManager surfaced it at WARN with the IOException cause attached).
-            if (isClosed) {
-                env.logger.debug("MultiChannel", "Receive loop ended after close", t)
-                binaryChannels.values.forEach { it.closeWithError(null) }
-                multiChannel.close()
-            } else {
-                env.logger.warn("MultiChannel", "Exception in multichannel", t)
-                binaryChannels.values.forEach { it.closeWithError(t) }
-                multiChannel.close(CancellationException("Multi-channel failure", t))
+            //
+            // Otherwise the peer ended the connection, or the scope was cancelled. Calls that
+            // wait for the peer fail here; the rest is closed by [startReceiving].
+            withContext(NonCancellable) {
+                if (isClosed.value) {
+                    env.logger.debug("MultiChannel", "Receive loop ended after close", t)
+                    closeBinaryChannels(null)
+                    multiChannel.close()
+                } else {
+                    env.logger.warn("MultiChannel", "Exception in multichannel", t)
+                    // A response can be directly followed by the end of the connection.
+                    awaitDeliveries(coroutineScope)
+                    closeBinaryChannels(t)
+                    multiChannel.close(CancellationException("Multi-channel failure", t))
+                }
             }
         }
+    }
+
+    /** Waits until every packet that was received has reached the call that it belongs to. */
+    private suspend fun awaitDeliveries(coroutineScope: CoroutineScope) {
+        val running = synchronized(handlersLock) { runningHandlers.keys.toSet() }
+        coroutineScope.coroutineContext.job.children
+            .filter { it !in running }
+            .toList()
+            .joinAll()
+    }
+
+    private suspend fun closeBinaryChannels(cause: Throwable?) = binaryChannelLock.withLock {
+        if (!hasBinaryEnded) {
+            hasBinaryEnded = true
+            binaryEndCause = cause
+        }
+        binaryChannels.values.forEach { it.closeWithError(cause) }
     }
 
     private suspend fun CoroutineScope.launchHandler(p: Packet<T>) {
@@ -214,20 +349,43 @@ abstract class PacketChannelBase<T>(
                     serviceChannel.call(ChannelId(p.id), p.endpoint, callData, callId)
                 }
 
-                sendPacket(false, p.id, p.messageId, p.endpoint, response)
+                closingOnWriteFailure {
+                    sendPacket(false, p.id, p.messageId, p.endpoint, response)
+                    hasAnswered.value = true
+                }
             } finally {
                 unregisterHandler(callId)
             }
         }
-        if (p.isServiceClose) {
-            synchronized(handlersLock) { closeHandlers.add(handlerJob) }
-            handlerJob.invokeOnCompletion {
-                synchronized(handlersLock) { closeHandlers.remove(handlerJob) }
-            }
-        } else {
-            registerHandler(callId, handlerJob)
+        synchronized(handlersLock) { runningHandlers[handlerJob] = p.id }
+        // If [close] is past cancelling the handlers that it found, it did not see this one.
+        if (isClosed.value) handlerJob.cancel(handlerCancellation)
+        handlerJob.invokeOnCompletion {
+            synchronized(handlersLock) { runningHandlers.remove(handlerJob) }
         }
+        if (!p.isServiceClose) registerHandler(callId, handlerJob)
         handlerJob.start()
+    }
+
+    /**
+     * Runs [block], which sends something that no caller waits for. If it fails because the
+     * transport can no longer be written to, such as when the peer closes at that moment, the
+     * connection is closed. Thrown here it would be an uncaught exception instead.
+     */
+    private inline fun closingOnWriteFailure(block: () -> Unit) {
+        try {
+            block()
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            if (!hasWriteFailed.value) throw t
+            env.logger.warn("PacketChannel", "Closing after failed write", t)
+            launchClose()
+        }
+    }
+
+    private fun CoroutineScope.launchSend(block: suspend () -> Unit) = launch {
+        closingOnWriteFailure { block() }
     }
 
     /**
@@ -270,7 +428,7 @@ abstract class PacketChannelBase<T>(
                 ),
                 onSentAfterCancel
             )
-            launch {
+            launchSend {
                 val binaryData = response.readBinary()
                 var id = 0
                 val packetMax = maxSize.toInt().coerceAtLeast(1)
@@ -408,7 +566,9 @@ abstract class PacketChannelBase<T>(
         try {
             return binaryChannels.getOrPut(id) {
                 env.logger.info("SerializedChannel", "Creating binary channel $id")
-                BinaryChannel(id, env)
+                BinaryChannel(id, env).also {
+                    if (hasBinaryEnded) it.closeWithError(binaryEndCause)
+                }
             }
         } finally {
             binaryChannelLock.unlock()
@@ -488,41 +648,105 @@ abstract class PacketChannelBase<T>(
         return serviceChannel.registerHost(service)
     }
 
+    /**
+     * Closes the registered services, then runs the [onClose] observers, and returns when both
+     * are done. If this connection is already closing, waits for that instead, unless this is
+     * called by something that is itself part of closing a connection.
+     *
+     * Cancelling the caller also cancels what it is waiting for, unless another call has been
+     * waiting for longer. If that is a service, the observers still run. If it is an observer,
+     * the remaining ones are skipped.
+     */
     override suspend fun close() {
-        callLock.lock()
+        val caller = coroutineContext
+        // The call from [launchClose], which gives way to any other.
+        val isLaunched = caller[DuringClose]?.closed === closed
+        val call = Any()
+        val isFirst = synchronized(observersLock) {
+            val isFirst = isClosed.compareAndSet(expect = false, update = true)
+            if (!isFirst && caller.isDuringClose) return
+            if (!isLaunched) waitingCloses.add(call)
+            isFirst
+        }
+        var failure: Throwable? = null
         try {
-            if (isClosed) return
-            writer.close()
-            multiChannel.close()
-            val handlerJobs = synchronized(handlersLock) {
-                (handlers.values + closeHandlers).also {
-                    handlers.clear()
-                    closeHandlers.clear()
-                }
+            if (isFirst) {
+                // Separate from the caller, which can be a handler that this cancels.
+                CoroutineScope(caller.minusKey(Job) + DuringClose(closed))
+                    .launch(start = CoroutineStart.UNDISPATCHED) {
+                        try {
+                            runClose()
+                        } catch (t: Throwable) {
+                            failure = t
+                        } finally {
+                            closed.complete()
+                        }
+                    }
             }
-            handlerJobs.forEach {
-                it.cancel(CancellationException("PacketChannel closed"))
+            // Joining throws in a cancelled caller even if there is nothing to wait for.
+            if (!closed.isCompleted) closed.join()
+        } catch (t: CancellationException) {
+            val (isNext, isObserver) = synchronized(observersLock) {
+                ((waitingCloses.firstOrNull() ?: call) === call) to hasNotifiedObservers
             }
-            binaryChannels.values.forEach {
-                it.closeWithError(null)
+            // A handler of this connection is cancelled by the close itself.
+            val isOwnCancellation = generateSequence<Throwable>(t) { it.cause }
+                .any { it === handlerCancellation }
+            if (isNext && !isOwnCancellation) {
+                if (isObserver && !isLaunched) observerCalls.cancel(t) else serviceCloses.cancel(t)
             }
-            serviceChannel.close()
-            isClosed = true
-            onCloseObservers.forEach { it.invoke() }
+            throw t
         } finally {
-            callLock.unlock()
+            synchronized(observersLock) { waitingCloses.remove(call) }
+        }
+        failure?.let { throw it }
+    }
+
+    private suspend fun runClose() {
+        writer.close()
+        multiChannel.close()
+        val handlerJobs = synchronized(handlersLock) {
+            (handlers.values + runningHandlers.keys).also { handlers.clear() }
+        }
+        handlerJobs.forEach { it.cancel(handlerCancellation) }
+        closeBinaryChannels(null)
+        try {
+            earlyCloseLock.withLock { runCancellable(serviceCloses) { serviceChannel.close() } }
+        } finally {
+            val observers = synchronized(observersLock) {
+                hasNotifiedObservers = true
+                onCloseObservers.toList()
+            }
+            runCancellable(observerCalls) { observers.forEach { it.invoke() } }
         }
     }
 
+    /**
+     * Runs [block] so that cancelling [job] cancels it. Unlike with [withContext], it still starts
+     * if [job] is cancelled already, so that whatever does not suspend is closed.
+     */
+    private suspend fun runCancellable(job: Job, block: suspend () -> Unit) =
+        CoroutineScope(coroutineContext + job)
+            .async(start = CoroutineStart.UNDISPATCHED) { block() }
+            .await()
+
+    /** Whether the caller is part of closing a connection, and so must not wait for a close. */
+    protected suspend fun isDuringClose(): Boolean = coroutineContext.isDuringClose
+
+    /** Runs [onClose] when the connection closes, or now if it already has. */
     override suspend fun onClose(onClose: suspend () -> Unit) {
-        onCloseObservers.add(onClose)
+        val isLate = synchronized(observersLock) {
+            if (!hasNotifiedObservers) onCloseObservers.add(onClose)
+            hasNotifiedObservers
+        }
+        if (isLate) onClose()
     }
 
     // region CancellationSupport
 
     override suspend fun sendCancel(callId: RpcCallId) {
         if (callId !is PacketCallId) return
-        if (isClosed) return
+        if (isClosed.value) return
         // Cancel frames carry no payload; we only encode a placeholder Unit because the wire
         // schema requires a non-null `data` of type T. Receivers must not inspect the data
         // field on cancel frames (handled by the early-return in the receive loop).
@@ -667,7 +891,12 @@ abstract class PacketChannelBase<T>(
         try {
             writer.write(onSentAfterCancel) {
                 started = true
-                sendLocked(packet)
+                try {
+                    sendLocked(packet)
+                } catch (t: Throwable) {
+                    hasWriteFailed.value = true
+                    throw t
+                }
             }
         } catch (t: CancellationException) {
             // The caller was cancelled before its turn. A service close is queued instead of

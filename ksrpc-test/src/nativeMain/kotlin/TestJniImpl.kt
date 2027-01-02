@@ -19,7 +19,7 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.toByteArray
 import kotlin.test.assertEquals
 
-class TestJniImpl : JniTestInterface {
+class TestJniImpl(private val onCloseRequest: () -> Unit = {}) : JniTestInterface {
     override suspend fun binaryRpc(u: Pair<String, String>): ByteReadChannel {
         if (u.first == "Long") {
             return ByteReadChannel(jniTestContent.encodeToByteArray())
@@ -32,6 +32,10 @@ class TestJniImpl : JniTestInterface {
         "Input: " + u.toByteArray().decodeToString()
 
     override suspend fun ping(input: String): String {
+        if (input == "close") {
+            onCloseRequest()
+            return "closing"
+        }
         assertEquals("ping", input)
         return "pong"
     }
