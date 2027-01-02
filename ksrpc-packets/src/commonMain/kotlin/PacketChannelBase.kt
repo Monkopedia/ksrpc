@@ -47,6 +47,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.job
@@ -357,6 +358,8 @@ abstract class PacketChannelBase<T>(
             }
         }
         synchronized(handlersLock) { runningHandlers[handlerJob] = p.id }
+        // If [close] is past cancelling the handlers that it found, it did not see this one.
+        if (isClosed.value) handlerJob.cancel(handlerCancellation)
         handlerJob.invokeOnCompletion {
             synchronized(handlersLock) { runningHandlers.remove(handlerJob) }
         }
@@ -708,15 +711,24 @@ abstract class PacketChannelBase<T>(
         handlerJobs.forEach { it.cancel(handlerCancellation) }
         closeBinaryChannels(null)
         try {
-            withContext(serviceCloses) { earlyCloseLock.withLock { serviceChannel.close() } }
+            earlyCloseLock.withLock { runCancellable(serviceCloses) { serviceChannel.close() } }
         } finally {
             val observers = synchronized(observersLock) {
                 hasNotifiedObservers = true
                 onCloseObservers.toList()
             }
-            withContext(observerCalls) { observers.forEach { it.invoke() } }
+            runCancellable(observerCalls) { observers.forEach { it.invoke() } }
         }
     }
+
+    /**
+     * Runs [block] so that cancelling [job] cancels it. Unlike with [withContext], it still starts
+     * if [job] is cancelled already, so that whatever does not suspend is closed.
+     */
+    private suspend fun runCancellable(job: Job, block: suspend () -> Unit) =
+        CoroutineScope(coroutineContext + job)
+            .async(start = CoroutineStart.UNDISPATCHED) { block() }
+            .await()
 
     /** Whether the caller is part of closing a connection, and so must not wait for a close. */
     protected suspend fun isDuringClose(): Boolean = coroutineContext.isDuringClose

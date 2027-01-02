@@ -689,6 +689,34 @@ class PeerCloseTest {
         withTimeout(TIMEOUT) { interrupted.await() }
     }
 
+    /** Here something else holds up the close at first, so that it has not reached them yet. */
+    @Test
+    fun callerCancelledBeforeServicesCloseStillClosesThem() = withPipes {
+        val closing = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val early = object : PeerCloseChild, PeerDrivenService {
+            override suspend fun ping(value: String): String = value
+
+            override suspend fun close() {
+                closing.complete(Unit)
+                gate.await()
+            }
+        }
+        server.registerHost<PeerCloseChild, String>(early)
+        root.child("x")
+        root.child("y")
+        val call = scope.launch { assertFails { root.gated("x") } }
+        withTimeout(TIMEOUT) { handlerStarted.await() }
+        clientOut.flushAndClose()
+        withTimeout(TIMEOUT) { closing.await() }
+        closeCancelled()
+        gate.complete(Unit)
+        withTimeout(TIMEOUT) { server.close() }
+        assertEquals(2, childrenClosed.value)
+        assertEquals(1, serverCloses.value)
+        withTimeout(TIMEOUT) { call.join() }
+    }
+
     /** Such as one that says goodbye to the peer, which fails if the peer has gone. */
     @Test
     fun throwingServiceDoesNotKeepOthersOpen() = withPipes {
