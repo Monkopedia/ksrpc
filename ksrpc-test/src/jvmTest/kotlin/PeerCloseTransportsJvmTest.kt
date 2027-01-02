@@ -22,6 +22,8 @@ import com.monkopedia.ksrpc.annotation.KsService
 import com.monkopedia.ksrpc.annotation.KsrpcInternal
 import com.monkopedia.ksrpc.channels.Connection
 import com.monkopedia.ksrpc.channels.registerDefault
+import com.monkopedia.ksrpc.jni.JniConnection
+import com.monkopedia.ksrpc.jni.JniSerialization
 import com.monkopedia.ksrpc.jni.JniSerialized
 import com.monkopedia.ksrpc.jni.KsrpcNativeHost
 import com.monkopedia.ksrpc.jni.NativeUtils
@@ -227,6 +229,59 @@ class PeerCloseTransportsJvmTest {
         scope.cancel()
         withTimeout(TIMEOUT) { closed.await() }
         withTimeout(TIMEOUT) { scope.coroutineContext[Job]!!.join() }
+    }
+
+    @Test
+    fun jniCloseFromNativeSideClosesBoth() = withJni { connection, _ ->
+        val stub = connection.defaultChannel().toStub<JniTestInterface, JniSerialized>()
+        // The connection can close before the answer is sent.
+        runCatching { stub.ping("close") }
+        withTimeout(TIMEOUT) { closed.await() }
+        withTimeout(TIMEOUT) { connection.close() }
+    }
+
+    @Test
+    fun jniCloseFromJvmObserverReturns() = withJni { connection, _ ->
+        val returned = CompletableDeferred<Unit>()
+        connection.onClose {
+            connection.close()
+            returned.complete(Unit)
+        }
+        withTimeout(TIMEOUT) { connection.close() }
+        withTimeout(TIMEOUT) { returned.await() }
+    }
+
+    /** The native side has to answer the close although its scope has ended as well. */
+    @Test
+    fun jniCloseAfterScopeCancelReturns() = withJni { connection, scope ->
+        scope.cancel()
+        withTimeout(TIMEOUT) { scope.coroutineContext[Job]!!.join() }
+        withTimeout(TIMEOUT) { GlobalScope.launch { connection.close() }.join() }
+        withTimeout(TIMEOUT) { closed.await() }
+    }
+
+    /** Before the native side is attached there is nothing that could answer the close. */
+    @Test
+    fun jniCloseBeforeAttachReturns() = runBlockingUnit {
+        NativeUtils.loadLibraryFromJar("/libs/libksrpc_test.so")
+        val scope = CoroutineScope(Dispatchers.Default + Job())
+        val connection = JniConnection(scope, ksrpcEnvironment(JniSerialization()) {})
+        withTimeout(TIMEOUT) { GlobalScope.launch { connection.close() }.join() }
+        scope.cancel()
+    }
+
+    private fun withJni(test: suspend (JniConnection, CoroutineScope) -> Unit) = runBlockingUnit {
+        NativeUtils.loadLibraryFromJar("/libs/libksrpc_test.so")
+        val scope = CoroutineScope(Dispatchers.Default + Job())
+        try {
+            val connection = scope.async {
+                KsrpcNativeHost.connect(scope, TestNativeHost::initialize)
+            }.await()
+            connection.onClose { closed.complete(Unit) }
+            test(connection, scope)
+        } finally {
+            scope.cancel()
+        }
     }
 
     private suspend fun host(connection: Connection<String>) {

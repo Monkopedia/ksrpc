@@ -196,5 +196,10 @@ fun createContinuationRelay(env: CPointer<JNIEnvVar>, clazz: jobject, output: jo
 @CName("Java_com_monkopedia_ksrpc_TestNativeHost_initialize")
 fun initialize(env: CPointer<JNIEnvVar>, clazz: jobject, host: jobject) =
     ksrpcHostConnection(env, host) { conn ->
-        conn.registerDefault(TestJniImpl().serialized(conn.env))
+        val service = TestJniImpl(
+            onCloseRequest = { GlobalScope.launch(JNIDispatcher) { conn.close() } }
+        )
+        // Closing from an observer as well must not make the two sides wait for each other.
+        conn.onClose { conn.close() }
+        conn.registerDefault(service.serialized(conn.env))
     }

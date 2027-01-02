@@ -31,10 +31,10 @@ import kotlinx.cinterop.CPointed
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.asStableRef
+import kotlinx.cinterop.invoke
 import kotlinx.cinterop.toCPointer
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 
@@ -45,6 +45,9 @@ class NativeConnection(
 ) : PacketChannelBase<JniSerialized>(scope, env) {
     private val receiveChannel = Channel<Packet<JniSerialized>>()
     private val typeConverter = newTypeConverter<Any?>()
+
+    // On the dispatcher of the connection's scope, but not cancelled with it.
+    private val unscoped = CoroutineScope(scope.coroutineContext.minusKey(Job))
 
     init {
         startReceiveLoop()
@@ -68,28 +71,48 @@ class NativeConnection(
 
     override suspend fun receiveLocked(): Packet<JniSerialized> = receiveChannel.receive()
 
+    /** Closes both sides. The JVM side closes first, and then closes this one. */
     override suspend fun close() {
-        suspendCoroutine {
-            JNI.JniConnection.closeFromNative(
-                NativeJniContinuationConverter<Int>(threadEnv).convertFrom(
-                    it.withConverter(typeConverter.int)
-                )!!,
-                objectRef
-            )
+        if (isDuringClose()) {
+            // The JVM side may be waiting for what is calling this.
+            closeThisSide()
+            unscoped.launch { closeThroughJvm() }
+        } else {
+            closeThroughJvm()
         }
     }
 
-    // ATOMIC, because the JVM side waits for the continuation even if the scope is cancelled.
-    @OptIn(DelicateCoroutinesApi::class)
+    private suspend fun closeThroughJvm() {
+        // [objectRef] is weak, and the JVM side can be gone once it has closed.
+        val jvmSide = threadJni.NewLocalRef!!.invoke(threadEnv, objectRef)
+            ?: return closeThisSide()
+        suspendCoroutine {
+            JNI.JniConnection.closeFromNative(
+                jvmSide,
+                NativeJniContinuationConverter<Int>(threadEnv).convertFrom(
+                    it.withConverter(typeConverter.int)
+                )
+            )
+            threadJni.DeleteLocalRef!!.invoke(threadEnv, jvmSide)
+        }
+    }
+
+    private suspend fun closeThisSide() {
+        try {
+            super.close()
+        } finally {
+            receiveChannel.close()
+        }
+    }
+
+    // Not in [scope], because the JVM side waits for the continuation even if that is cancelled.
     internal fun closeFromJvm(continuation: JavaJniContinuation<Int>) {
-        scope.launch(start = CoroutineStart.ATOMIC) {
-            try {
-                super.close()
-                receiveChannel.close()
-                continuation.resumeWith(typeConverter.int, Result.success(0))
-            } catch (t: Throwable) {
-                continuation.resumeWith(typeConverter.int, Result.failure(t))
+        unscoped.launch {
+            val result = runCatching {
+                closeThisSide()
+                0
             }
+            continuation.resumeWith(typeConverter.int, result)
         }
     }
 
