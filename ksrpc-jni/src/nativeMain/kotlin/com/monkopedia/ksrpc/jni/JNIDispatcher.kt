@@ -57,6 +57,7 @@ object JNIDispatcher : CoroutineDispatcher() {
         try {
             dispatchThread = true
             while (id < threadCount.value) {
+                UnusedGlobalRefs.deleteAll()
                 channel.tryReceive().onSuccess {
                     it.run()
                 }.onFailure {

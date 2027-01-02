@@ -31,6 +31,7 @@ import kotlinx.cinterop.CPointed
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.asStableRef
+import kotlinx.cinterop.invoke
 import kotlinx.cinterop.toCPointer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
@@ -54,13 +55,15 @@ class NativeConnection(
             packet
         )
         suspendCoroutine<Int> {
-            JNI.JniConnection.sendFromNative(
-                objectRef,
-                serialized.readSerialized().toJvm(threadEnv),
-                NativeJniContinuationConverter<Int>(threadEnv).convertFrom(
-                    it.withConverter(typeConverter.int)
-                )
+            val jvmPacket = serialized.readSerialized().toJvm(threadEnv)
+            val continuation = NativeJniContinuationConverter<Int>(threadEnv).convertFrom(
+                it.withConverter(typeConverter.int)
             )
+            JNI.JniConnection.sendFromNative(objectRef, jvmPacket, continuation)
+            // The dispatcher thread never returns to the JVM, so nothing else deletes these, and
+            // the continuation would keep this call and its packets in memory.
+            threadJni.DeleteLocalRef!!.invoke(threadEnv, continuation)
+            threadJni.DeleteLocalRef!!.invoke(threadEnv, jvmPacket)
         }
     }
 
