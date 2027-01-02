@@ -19,56 +19,83 @@ import com.monkopedia.ksrpc.jni.JNIControl
 import com.monkopedia.ksrpc.jni.JniSerialized
 import com.monkopedia.ksrpc.jni.KsrpcNativeHost
 import com.monkopedia.ksrpc.jni.NativeUtils
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.readRemaining
+import io.ktor.utils.io.readText
 import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
-/**
- * Runs calls in a JVM with `-Xcheck:jni`, which ends the process as soon as native code uses a JNI
- * reference that is not valid on its thread. Without the flag such a use only crashes by chance.
- */
+/** Runs calls in a separate JVM, because a mistake with a JNI reference can end the process. */
 class JniReferenceTest {
 
     @Test
-    fun testReferencesAreValidOnOneDispatcherThread() = runChecked(threads = 1)
+    fun testReferencesAreValidOnOneDispatcherThread() = runValidityCheck(threads = 1)
 
     @Test
-    fun testReferencesAreValidOnSeveralDispatcherThreads() = runChecked(threads = 4)
+    fun testReferencesAreValidOnSeveralDispatcherThreads() = runValidityCheck(threads = 4)
 
-    private fun runChecked(threads: Int) {
+    /**
+     * `-Xcheck:jni` ends the process as soon as native code uses a reference that is not valid on
+     * its thread. Without the flag such a use only crashes by chance.
+     */
+    private fun runValidityCheck(threads: Int) {
+        val output = runInJvm(listOf("-Xcheck:jni", "-Xmx256m"), "calls", threads)
+        // The warnings about unchecked exceptions and the number of references are expected.
+        assertFalse("FATAL ERROR" in output, output.take(MAX_OUTPUT))
+    }
+
+    /**
+     * The calls transfer about 200 MB in total, which does not fit if the JVM has to keep what
+     * earlier calls used.
+     */
+    @Test
+    fun testReferencesDoNotAccumulate() {
+        runInJvm(listOf("-XX:+ExitOnOutOfMemoryError", "-Xmx128m"), "large", threads = 1)
+    }
+
+    private fun runInJvm(flags: List<String>, mode: String, threads: Int): String {
         val log = File.createTempFile("jni-reference-test", ".log")
         try {
-            val process = ProcessBuilder(
-                File(System.getProperty("java.home"), "bin/java").path,
-                "-Xcheck:jni",
-                "-Xmx256m",
-                "-XX:-CreateCoredumpOnCrash",
-                "-XX:ErrorFile=${log.path}.hs_err",
-                "-cp",
-                System.getProperty("java.class.path"),
-                JniReferenceTestMain::class.java.name,
-                threads.toString()
-            ).redirectErrorStream(true).redirectOutput(log).start()
+            val command = listOf(File(System.getProperty("java.home"), "bin/java").path) +
+                flags +
+                listOf(
+                    "-XX:-CreateCoredumpOnCrash",
+                    "-XX:ErrorFile=${log.path}.hs_err",
+                    "-cp",
+                    System.getProperty("java.class.path"),
+                    JniReferenceTestMain::class.java.name,
+                    mode,
+                    threads.toString()
+                )
+            val process =
+                ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log).start()
             val exited = process.waitFor(2, TimeUnit.MINUTES)
             if (!exited) process.destroyForcibly().waitFor()
             val output = log.readText()
-            // The warnings about unchecked exceptions and the number of references are expected.
-            assertFalse("FATAL ERROR" in output, output.take(4000))
-            assertTrue(exited, "Timed out: ${output.take(4000)}")
-            assertEquals(0, process.exitValue(), output.take(4000))
-            assertTrue(JniReferenceTestMain.DONE in output, output.take(4000))
+            assertTrue(exited, "Timed out: ${output.takeLast(MAX_OUTPUT)}")
+            assertEquals(0, process.exitValue(), output.takeLast(MAX_OUTPUT))
+            assertTrue(JniReferenceTestMain.DONE in output, output.takeLast(MAX_OUTPUT))
+            return output
         } finally {
             log.delete()
             File("${log.path}.hs_err").delete()
         }
+    }
+
+    private companion object {
+        const val MAX_OUTPUT = 4000
     }
 }
 
@@ -77,20 +104,48 @@ object JniReferenceTestMain {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        // Returning or throwing would not end the process, because the dispatcher threads go on.
+        val exitCode = try {
+            runBlocking(Dispatchers.Default) {
+                withTimeout(90.seconds) { runCalls(args[0], args[1].toInt()) }
+            }
+            println(DONE)
+            0
+        } catch (t: Throwable) {
+            t.printStackTrace()
+            1
+        }
+        System.out.flush()
+        Runtime.getRuntime().halt(exitCode)
+    }
+
+    private suspend fun runCalls(mode: String, threads: Int) {
         val isLinux = NativeUtils::class.java.getResource("/libs/libksrpc_test.so") != null
         NativeUtils.loadLibraryFromJar("/libs/libksrpc_test.${if (isLinux) "so" else "dylib"}")
-        JNIControl.initJniDispatcher(args[0].toInt())
-        runBlocking(Dispatchers.Default) {
-            val connectionScope = CoroutineScope(Dispatchers.Default + Job())
-            val connection = KsrpcNativeHost.connect(connectionScope, TestNativeHost::initialize)
-            val stub = connection.defaultChannel().toStub<JniTestInterface, JniSerialized>()
+        JNIControl.initJniDispatcher(threads)
+        val connectionScope = CoroutineScope(Dispatchers.Default + Job())
+        val connection = KsrpcNativeHost.connect(connectionScope, TestNativeHost::initialize)
+        val stub = connection.defaultChannel().toStub<JniTestInterface, JniSerialized>()
+        if (mode == "large") {
+            // Each packet of these creates many more references than a local frame reserves.
+            val response = stub.binaryRpc("Long" to "").readRemaining().readText()
+            assertEquals(jniTestContent, response)
+            val request = ByteReadChannel(jniTestContent.encodeToByteArray())
+            assertEquals("Input: $jniTestContent", stub.inputRpc(request))
+            stub.echoAll(callsPerCaller = 100, suffix = "x".repeat(250_000))
+        } else {
+            stub.echoAll(callsPerCaller = 25, suffix = "")
+        }
+    }
+
+    private suspend fun JniTestInterface.echoAll(callsPerCaller: Int, suffix: String) =
+        coroutineScope {
             repeat(4) { caller ->
                 launch {
-                    repeat(25) { assertEquals("$caller $it", stub.rpc("$caller" to "$it")) }
+                    repeat(callsPerCaller) {
+                        assertTrue("$caller $it$suffix" == rpc("$caller" to "$it$suffix"))
+                    }
                 }
             }
         }
-        println(DONE)
-        Runtime.getRuntime().halt(0)
-    }
 }
