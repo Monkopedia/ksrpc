@@ -38,9 +38,10 @@ import kotlin.jvm.JvmName
  * already running. A timeout around [close] cancels a service or observer that takes too long,
  * unless another caller has been waiting for longer.
  *
- * Waiting for the connection's scope is not enough. It completes once the services are closed, or
- * at once if it is cancelled, and the observers can run after that. They still use the scope's
- * dispatcher, so call [close] before shutting down a dispatcher that was created for it.
+ * Waiting for the connection's scope is not enough. After the peer has closed, it completes once
+ * the services are closed, and the observers can run after that. If the scope is cancelled or
+ * [close] is running, it does not wait for the services either. All of them can still use the
+ * scope's dispatcher, so call [close] before shutting down a dispatcher that was created for it.
  *
  * @sample com.monkopedia.ksrpc.samples.bidirectionalSetup
  */

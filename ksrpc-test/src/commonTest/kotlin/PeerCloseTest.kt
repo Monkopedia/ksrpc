@@ -626,6 +626,69 @@ class PeerCloseTest {
         withTimeout(TIMEOUT) { server.close() }
     }
 
+    /** The caller that gave up on the service does not count for the observer anymore. */
+    @Test
+    fun hangingServiceAndObserverCanTimeOut() = withPipes {
+        var observer: suspend () -> Unit = {}
+        val serviceEnded = hang { onChildClose = it }
+        val observerEnded = hang { observer = it }
+        server.onClose { observer() }
+        root.child("x")
+        assertEquals(null, withTimeoutOrNull(100) { server.close() })
+        withTimeout(TIMEOUT) { serviceEnded.await() }
+        assertEquals(null, withTimeoutOrNull(100) { server.close() })
+        withTimeout(TIMEOUT) { observerEnded.await() }
+        withTimeout(TIMEOUT) { server.close() }
+    }
+
+    @Test
+    fun outputStaysOpenWhileObserversRun() = withPipes {
+        val closedEarly = CompletableDeferred<Boolean>()
+        server.onClose {
+            delay(50)
+            closedEarly.complete(clientClosed.isCompleted)
+        }
+        clientOut.flushAndClose()
+        assertEquals(false, withTimeout(TIMEOUT) { closedEarly.await() })
+        withTimeout(TIMEOUT) { clientClosed.await() }
+    }
+
+    /** The close cancels the handler that started it, which does not end the service. */
+    @Test
+    fun hangingServiceCanTimeOutAfterHandlerClosed() = withPipes {
+        val interrupted = hang { onChildClose = it }
+        root.child("x")
+        scope.launch { runCatching { root.closeConnection("x") } }
+        withTimeout(TIMEOUT) { childClosing.await() }
+        delay(50)
+        assertTrue(!interrupted.isCompleted)
+        assertEquals(null, withTimeoutOrNull(100) { server.close() })
+        withTimeout(TIMEOUT) { interrupted.await() }
+        withTimeout(TIMEOUT) { server.close() }
+        assertEquals(1, serverCloses.value)
+    }
+
+    /** The one that started the close comes first, even if the other calls before it waits. */
+    @Test
+    fun callerDuringStartOfCloseDoesNotEndService() = withPipes {
+        val second = CompletableDeferred<Job>()
+        val interrupted = hang { block ->
+            onChildClose = {
+                second.complete(
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) { server.close() }
+                )
+                block()
+            }
+        }
+        root.child("x")
+        val first = scope.launch { server.close() }
+        withTimeout(TIMEOUT) { second.await() }.cancelAndJoin()
+        delay(50)
+        assertTrue(!interrupted.isCompleted, "ended by a later caller")
+        first.cancelAndJoin()
+        withTimeout(TIMEOUT) { interrupted.await() }
+    }
+
     /** Such as one that says goodbye to the peer, which fails if the peer has gone. */
     @Test
     fun throwingServiceDoesNotKeepOthersOpen() = withPipes {

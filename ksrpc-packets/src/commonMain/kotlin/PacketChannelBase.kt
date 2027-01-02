@@ -656,34 +656,32 @@ abstract class PacketChannelBase<T>(
      */
     override suspend fun close() {
         val caller = coroutineContext
-        val isFirst = isClosed.compareAndSet(expect = false, update = true)
-        if (!isFirst && caller.isDuringClose) return
-        var failure: Throwable? = null
-        if (isFirst) {
-            // Separate from the caller, which can be a handler that this cancels.
-            CoroutineScope(caller.minusKey(Job) + DuringClose(closed))
-                .launch(start = CoroutineStart.UNDISPATCHED) {
-                    try {
-                        runClose()
-                    } catch (t: Throwable) {
-                        failure = t
-                    } finally {
-                        closed.complete()
-                    }
-                }
-        }
-        awaitClosed(isLaunched = caller[DuringClose]?.closed === closed)
-        failure?.let { throw it }
-    }
-
-    /** [isLaunched] is set for [launchClose], which gives way to any other caller. */
-    private suspend fun awaitClosed(isLaunched: Boolean) {
-        // Joining throws in a cancelled caller even if there is nothing to wait for.
-        if (closed.isCompleted) return
+        // The call from [launchClose], which gives way to any other.
+        val isLaunched = caller[DuringClose]?.closed === closed
         val call = Any()
-        if (!isLaunched) synchronized(observersLock) { waitingCloses.add(call) }
+        val isFirst = synchronized(observersLock) {
+            val isFirst = isClosed.compareAndSet(expect = false, update = true)
+            if (!isFirst && caller.isDuringClose) return
+            if (!isLaunched) waitingCloses.add(call)
+            isFirst
+        }
+        var failure: Throwable? = null
         try {
-            closed.join()
+            if (isFirst) {
+                // Separate from the caller, which can be a handler that this cancels.
+                CoroutineScope(caller.minusKey(Job) + DuringClose(closed))
+                    .launch(start = CoroutineStart.UNDISPATCHED) {
+                        try {
+                            runClose()
+                        } catch (t: Throwable) {
+                            failure = t
+                        } finally {
+                            closed.complete()
+                        }
+                    }
+            }
+            // Joining throws in a cancelled caller even if there is nothing to wait for.
+            if (!closed.isCompleted) closed.join()
         } catch (t: CancellationException) {
             val (isNext, isObserver) = synchronized(observersLock) {
                 ((waitingCloses.firstOrNull() ?: call) === call) to hasNotifiedObservers
@@ -698,6 +696,7 @@ abstract class PacketChannelBase<T>(
         } finally {
             synchronized(observersLock) { waitingCloses.remove(call) }
         }
+        failure?.let { throw it }
     }
 
     private suspend fun runClose() {
