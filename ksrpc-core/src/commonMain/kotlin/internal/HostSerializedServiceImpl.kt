@@ -126,9 +126,17 @@ class HostSerializedChannelImpl<T>(
         }
     }
 
-    /** Closes every registered service whose id is not in [inUse]. Their failures are logged. */
-    suspend fun closeAllExcept(inUse: Set<String>) {
-        val unused = synchronized(serviceMapLock) { serviceMap.keys - inUse }
+    /**
+     * Closes every registered [PeerDrivenService] whose id is not in [inUse]. Their failures are
+     * logged.
+     */
+    suspend fun closePeerDrivenExcept(inUse: Set<String>) {
+        val unused = synchronized(serviceMapLock) {
+            serviceMap.filter { (id, service) ->
+                id !in inUse &&
+                    (service as? HostSerializedServiceImpl<*, T>)?.service is PeerDrivenService
+            }.keys
+        }
         unused.forEach {
             try {
                 close(ChannelId(it))

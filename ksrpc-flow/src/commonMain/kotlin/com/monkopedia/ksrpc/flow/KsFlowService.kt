@@ -21,6 +21,8 @@ import com.monkopedia.ksrpc.RpcFailure
 import com.monkopedia.ksrpc.RpcService
 import com.monkopedia.ksrpc.annotation.KsMethod
 import com.monkopedia.ksrpc.annotation.KsService
+import com.monkopedia.ksrpc.annotation.KsrpcInternal
+import com.monkopedia.ksrpc.internal.PeerDrivenService
 import com.monkopedia.ksrpc.toException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -71,12 +73,14 @@ interface KsFlowService<T> :
      * collector is closed first, for instance because either side closed the
      * connection, throws an [RpcException]. However the collection ends, then
      * closes the [KsCollectionToken]; a token from [asKsFlow] closes the
-     * collector in turn. After cancellation, the cancel and close calls are sent without
-     * waiting for their replies, so cancelling does not wait on the peer.
+     * collector in turn. After cancellation, the cancel and close calls are
+     * sent without waiting for their replies, so cancelling does not wait on
+     * the peer.
      */
+    @OptIn(KsrpcInternal::class)
     override suspend fun collect(collector: FlowCollector<T>) {
         val completion = CompletableDeferred<Unit>()
-        val collectorImpl = object : KsFlowCollector<T> {
+        val collectorImpl = object : KsFlowCollector<T>, PeerDrivenService {
             override suspend fun onItem(item: T) {
                 collector.emit(item)
             }

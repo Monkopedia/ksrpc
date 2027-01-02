@@ -30,7 +30,12 @@ import kotlin.jvm.JvmName
  *
  * A connection also closes when its peer closes it or its scope is cancelled: registered
  * services are closed and [onClose] observers run, as for a local [close]. Requests that the peer
- * sent before it closed are finished first.
+ * sent before it closed are finished first. A scope that is not cancelled completes once the
+ * services are closed. It does not wait for the observers.
+ *
+ * [close] returns when all of this is done, also if the peer or another caller started it. Only a
+ * call from an observer, or from a hosted service that is being closed, does not wait for a close
+ * that is already running.
  *
  * @sample com.monkopedia.ksrpc.samples.bidirectionalSetup
  */
